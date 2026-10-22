@@ -3,8 +3,7 @@
 // Note: All 2D and 3D arrays are flattened to 1D Row-major order arrays.
 
 #include "versions.h"
-#include <math.h>
-#include <stdlib.h>
+
 
 #define BRIEF_PATCH_RADIUS 8
 #define BRIEF_COMPARISONS (DESC_LENGTH * 8)
@@ -63,26 +62,34 @@ static int hamming_distance(const unsigned char* first, const unsigned char* sec
     return distance;
 }
 
+
 // STAGE 1: PREPROCESS 
-void v0_preprocess(unsigned char* img_in_rgb, unsigned char* img_out_gray, int width, int height) {
-    // 1.1 RGB to Grayscale
-    for (int row = 0; row < height; row++) {
-        for (int col = 0; col < width; col++) {
-            // Tính index 1D
-            int rgb_idx = (row * width + col) * 3;
-            int gray_idx = row * width + col;
-            
-            // Công thức chuẩn Grayscale
-            img_out_gray[gray_idx] = (unsigned char)(
-                0.299f * img_in_rgb[rgb_idx] + 
-                0.587f * img_in_rgb[rgb_idx + 1] + 
-                0.114f * img_in_rgb[rgb_idx + 2]
-            );
-        }
+void v0_stage1_rgb_to_gray(const unsigned char* img_in_rgb, unsigned char* img_out_gray, int width, int height) {
+    const size_t npix = (size_t)width * height;
+    for (size_t i = 0; i < npix; ++i) {
+        int r = img_in_rgb[i * 3 + 0];
+        int g = img_in_rgb[i * 3 + 1];
+        int b = img_in_rgb[i * 3 + 2];
+        // Công thức chuẩn ITU-R BT.601 số nguyên: (77*R + 150*G + 29*B) >> 8
+        img_out_gray[i] = (unsigned char)((77 * r + 150 * g + 29 * b) >> 8);
     }
+}  
 
-    // 1.2 TODO: Viết thêm đoạn xử lý Gaussian Blur 2D hoặc 1D.
+// Lọc mờ Gaussian Blur tự động cấp phát bộ đệm trung gian
+void v0_stage1_gaussian_blur(unsigned char* img_gray, int width, int height) {
+    const size_t npix = (size_t)width * height;
+    unsigned char* tmp = (unsigned char*)malloc(npix);
+    if (!tmp) return;
+    v0_stage1_gaussian_blur_preallocated(img_gray, width, height, tmp);
+    free(tmp);
+}
+// Function chính gọi toàn bộ quy trình Stage 1
+void v0_preprocess(unsigned char* img_in_rgb, unsigned char* img_out_gray, int width, int height) {
+    // 1. Chuyển sang Grayscale
+    v0_stage1_rgb_to_gray(img_in_rgb, img_out_gray, width, height);
 
+    // 2. Làm mượt bằng Gaussian Blur
+    v0_stage1_gaussian_blur(img_out_gray, width, height);
 }
 
  //STAGE 2: KEYPOINT DETECTION 
@@ -295,12 +302,129 @@ int v0_match_features(unsigned char* descA, int numA, unsigned char* descB, int 
 
 // 5. ESTIMATE HOMOGRAPHY (RANSAC)
 void v0_estimate_homography(Keypoint* kptsA, Keypoint* kptsB, Match* matches, int num_matches, float* out_H) {
-    // TODO
-
-    // Gán tạm H ma trận đơn vị để code compile không lỗi Logic trước khi làm:
+    // 1. Mặc định khởi tạo ma trận đơn vị 3x3
     out_H[0] = 1.0f; out_H[1] = 0.0f; out_H[2] = 0.0f;
     out_H[3] = 0.0f; out_H[4] = 1.0f; out_H[5] = 0.0f;
     out_H[6] = 0.0f; out_H[7] = 0.0f; out_H[8] = 1.0f;
+
+    if (num_matches < 4) return;
+
+    const int MAX_ITERS = 1000;
+    const double THRESH_SQ = 3.0 * 3.0; // Sai số khoảng cách 3.0 pixels
+    uint32_t rng = 12345u;              // Seed xác định (deterministic)
+
+    int best_inliers = 0;
+    double best_H[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+
+    // 2. Vòng lặp RANSAC 1000 lần
+    for (int iter = 0; iter < MAX_ITERS; ++iter) {
+        // 2.1 Bốc ngẫu nhiên 4 cặp điểm không trùng nhau từ matches
+        int sample_idx[4];
+        int picked = 0;
+        while (picked < 4) {
+            rng = rng * 1664525u + 1013904223u; // Bộ sinh số ngẫu nhiên LCG
+            int cand = (int)(rng % (uint32_t)num_matches);
+            bool dup = false;
+            for (int k = 0; k < picked; ++k) {
+                if (sample_idx[k] == cand) { dup = true; break; }
+            }
+            if (!dup) sample_idx[picked++] = cand;
+        }
+
+        // 2.2 Thiết lập hệ phương trình tuyến tính 8x8 cho DLT (Ah = b)
+        // Ánh xạ từ ảnh B (trainIdx) sang ảnh A (queryIdx)
+        double M[8][9];
+        for (int k = 0; k < 4; ++k) {
+            const Match* m = &matches[sample_idx[k]];
+            double xs = (double)kptsB[m->trainIdx].x; // Điểm nguồn: Ảnh B
+            double ys = (double)kptsB[m->trainIdx].y;
+            double xd = (double)kptsA[m->queryIdx].x; // Điểm đích : Ảnh A
+            double yd = (double)kptsA[m->queryIdx].y;
+
+            // Hàng 2k
+            M[2 * k][0] = xs;      M[2 * k][1] = ys;      M[2 * k][2] = 1.0;
+            M[2 * k][3] = 0.0;     M[2 * k][4] = 0.0;     M[2 * k][5] = 0.0;
+            M[2 * k][6] = -xd*xs;  M[2 * k][7] = -xd*ys;  M[2 * k][8] = xd;
+
+            // Hàng 2k + 1
+            M[2 * k + 1][0] = 0.0;     M[2 * k + 1][1] = 0.0;     M[2 * k + 1][2] = 0.0;
+            M[2 * k + 1][3] = xs;      M[2 * k + 1][4] = ys;      M[2 * k + 1][5] = 1.0;
+            M[2 * k + 1][6] = -yd*xs;  M[2 * k + 1][7] = -yd*ys;  M[2 * k + 1][8] = yd;
+        }
+
+        // 2.3 Khử Gauss 8x8 với Partial Pivoting để tìm h[0..7]
+        bool singular = false;
+        for (int i = 0; i < 8; ++i) {
+            int max_row = i;
+            double max_val = fabs(M[i][i]);
+            for (int r = i + 1; r < 8; ++r) {
+                double val = fabs(M[r][i]);
+                if (val > max_val) { max_val = val; max_row = r; }
+            }
+            if (max_val < 1e-12) { singular = true; break; }
+
+            // Đổi hàng
+            if (max_row != i) {
+                for (int c = i; c < 9; ++c) {
+                    double tmp = M[i][c];
+                    M[i][c] = M[max_row][c];
+                    M[max_row][c] = tmp;
+                }
+            }
+
+            // Chuẩn hóa hàng pivot
+            double pivot = M[i][i];
+            for (int c = i; c < 9; ++c) M[i][c] /= pivot;
+
+            // Khử các hàng khác
+            for (int r = 0; r < 8; ++r) {
+                if (r == i) continue;
+                double factor = M[r][i];
+                for (int c = i; c < 9; ++c) M[r][c] -= factor * M[i][c];
+            }
+        }
+        if (singular) continue; // Bỏ qua nếu bộ 4 điểm suy biến
+
+        // 2.4 Tạo ma trận Homography ứng viên 3x3 (chuẩn hóa H[8] = 1.0)
+        double cur_H[9];
+        for (int i = 0; i < 8; ++i) cur_H[i] = M[i][8];
+        cur_H[8] = 1.0;
+
+        // 2.5 Đếm số lượng Inliers trên toàn bộ các cặp điểm matches
+        int cur_inliers = 0;
+        for (int j = 0; j < num_matches; ++j) {
+            const Match* m = &matches[j];
+            double xb = (double)kptsB[m->trainIdx].x;
+            double yb = (double)kptsB[m->trainIdx].y;
+            double xa = (double)kptsA[m->queryIdx].x;
+            double ya = (double)kptsA[m->queryIdx].y;
+
+            double w = cur_H[6] * xb + cur_H[7] * yb + cur_H[8];
+            if (fabs(w) < 1e-7) continue;
+
+            double u = (cur_H[0] * xb + cur_H[1] * yb + cur_H[2]) / w;
+            double v = (cur_H[3] * xb + cur_H[4] * yb + cur_H[5]) / w;
+
+            double dx = u - xa;
+            double dy = v - ya;
+            if (dx * dx + dy * dy <= THRESH_SQ) {
+                cur_inliers++;
+            }
+        }
+
+        // 2.6 Lưu lại ma trận tốt nhất
+        if (cur_inliers > best_inliers) {
+            best_inliers = cur_inliers;
+            for (int i = 0; i < 9; ++i) best_H[i] = cur_H[i];
+        }
+    }
+
+    // 3. Trả về ma trận Homography float tốt nhất cho Stage 6
+    if (best_inliers >= 4) {
+        for (int i = 0; i < 9; ++i) {
+            out_H[i] = (float)best_H[i];
+        }
+    }
 }
 
 //STAGE 6: WARP AND BLEND

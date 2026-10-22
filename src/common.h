@@ -1,6 +1,12 @@
 #ifndef COMMON_H
 #define COMMON_H
 
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+
 // Định nghĩa giới hạn cấp phát tĩnh cho C thuần 
 #define MAX_KEYPOINTS 5000   // Số lượng điểm đặc trưng tối đa mỗi ảnh
 #define DESC_LENGTH 32       // Chiều dài descriptor nhị phân (32 bytes = 256 bits, ví dụ ORB/BRIEF)
