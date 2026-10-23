@@ -214,17 +214,20 @@ int v0_detect_keypoints(unsigned char* img_gray, int width, int height, Keypoint
 void v0_compute_descriptors(unsigned char* img_gray, int width, int height, Keypoint* kpts, int num_kpts, unsigned char* out_desc) {
     int keypoint_index;
 
+    // 1. Kiểm tra dữ liệu đầu vào trước khi tính descriptor
     if (img_gray == NULL || kpts == NULL || out_desc == NULL ||
         width <= 0 || height <= 0 || num_kpts <= 0) {
         return;
     }
 
+    // 2. Duyệt qua từng keypoint để tạo descriptor BRIEF
     for (keypoint_index = 0; keypoint_index < num_kpts; ++keypoint_index) {
         int comparison;
         int base_x = (int)lroundf(kpts[keypoint_index].x);
         int base_y = (int)lroundf(kpts[keypoint_index].y);
         unsigned char* descriptor = out_desc + keypoint_index * DESC_LENGTH;
 
+        // 3. So sánh các cặp điểm ảnh được định nghĩa sẵn
         for (comparison = 0; comparison < BRIEF_COMPARISONS; ++comparison) {
             int ax;
             int ay;
@@ -238,6 +241,7 @@ void v0_compute_descriptors(unsigned char* img_gray, int width, int height, Keyp
             unsigned char second_value;
 
             brief_pair(comparison, &ax, &ay, &bx, &by);
+            // Giới hạn tọa độ để các điểm so sánh luôn nằm trong ảnh
             first_x = clamp_int(base_x + ax, 0, width - 1);
             first_y = clamp_int(base_y + ay, 0, height - 1);
             second_x = clamp_int(base_x + bx, 0, width - 1);
@@ -245,6 +249,7 @@ void v0_compute_descriptors(unsigned char* img_gray, int width, int height, Keyp
             first_value = img_gray[first_y * width + first_x];
             second_value = img_gray[second_y * width + second_x];
 
+            // 4. Mã hóa kết quả so sánh thành từng bit nhị phân
             if (first_value < second_value) {
                 descriptor[comparison / 8] |=
                     (unsigned char)(1u << (comparison % 8));
@@ -261,11 +266,13 @@ int v0_match_features(unsigned char* descA, int numA, unsigned char* descB, int 
     int match_count = 0;
     int query_index;
 
+    // 1. Kiểm tra dữ liệu đầu vào trước khi ghép cặp
     if (descA == NULL || descB == NULL || out_matches == NULL ||
         numA <= 0 || numB <= 0 || max_matches <= 0) {
         return 0;
     }
 
+    // 2. Tìm descriptor tương ứng tốt nhất cho từng keypoint
     for (query_index = 0; query_index < numA && match_count < max_matches; ++query_index) {
         int train_index;
         int best_index = -1;
@@ -273,6 +280,7 @@ int v0_match_features(unsigned char* descA, int numA, unsigned char* descB, int 
         int second_best_distance = DESC_LENGTH * 8 + 1;
         const unsigned char* query_descriptor = descA + query_index * DESC_LENGTH;
 
+        // 3. So sánh khoảng cách Hamming với toàn bộ descriptor ảnh B
         for (train_index = 0; train_index < numB; ++train_index) {
             int distance = hamming_distance(
                 query_descriptor,
@@ -288,6 +296,7 @@ int v0_match_features(unsigned char* descA, int numA, unsigned char* descB, int 
             }
         }
 
+        // 4. Dùng kiểm tra tỷ lệ để lọc các ghép cặp không đáng tin cậy
         if (best_index >= 0 && second_best_distance > 0 &&
             (float)best_distance < MATCH_RATIO_THRESHOLD * (float)second_best_distance) {
             out_matches[match_count].queryIdx = query_index;
