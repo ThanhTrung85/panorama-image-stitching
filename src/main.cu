@@ -183,6 +183,8 @@ int main(int argc, char** argv) {
 
     // 5. Tính trung bình và xuất ảnh
     if (version == 0) {
+        printf("ESTIMATED_H: %.8f %.8f %.8f %.8f %.8f %.8f %.8f %.8f %.8f\n",
+               H[0], H[1], H[2], H[3], H[4], H[5], H[6], H[7], H[8]);
         printf("\n--------------------------------\n");
         printf("AVERAGE END-TO-END TIME: %.3f ms\n", total_time / runs);
         printf("--------------------------------\n");

@@ -1,0 +1,15 @@
+# Binaries
+*.exe
+*.o
+*.obj
+
+# Test and output artifacts
+output/
+evaluation_output/
+synthetic_output/
+temp_*.jpg
+test_*.jpg
+
+# Python cache
+__pycache__/
+*.pyc
