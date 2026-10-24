@@ -187,10 +187,39 @@ int main(int argc, char** argv) {
         printf("AVERAGE END-TO-END TIME: %.3f ms\n", total_time / runs);
         printf("--------------------------------\n");
 
-        // Ghi mảng 1D ra file ảnh (.jpg)
-        // Hàm này yêu cầu: Tên file, Chiều rộng, Chiều cao, Số kênh màu (3), Dữ liệu mảng, Quality (100)
-        stbi_write_jpg(outImgPath, out_w, out_h, 3, img_out_panorama, 100);
-        printf("Saved panorama to %s\n", outImgPath);
+        // 1. Quét tìm cột biên phải thực tế (loại bỏ vùng canvas đen thừa)
+        int actual_w = out_w;
+        for (int x = out_w - 1; x >= 0; --x) {
+            bool has_pixel = false;
+            for (int y = 0; y < out_h; ++y) {
+                int idx = (y * out_w + x) * 3;
+                if (img_out_panorama[idx] > 0 || img_out_panorama[idx + 1] > 0 || img_out_panorama[idx + 2] > 0) {
+                    has_pixel = true;
+                    break;
+                }
+            }
+            if (has_pixel) {
+                actual_w = x + 1;
+                break;
+            }
+        }
+
+        // 2. Ghi mảng ra file ảnh (.jpg) với kích thước vừa khít
+        if (actual_w < out_w && actual_w > 0) {
+            unsigned char* cropped = (unsigned char*)malloc((size_t)actual_w * out_h * 3);
+            if (cropped) {
+                for (int y = 0; y < out_h; ++y) {
+                    memcpy(cropped + (size_t)y * actual_w * 3, img_out_panorama + (size_t)y * out_w * 3, (size_t)actual_w * 3);
+                }
+                stbi_write_jpg(outImgPath, actual_w, out_h, 3, cropped, 100);
+                free(cropped);
+            } else {
+                stbi_write_jpg(outImgPath, out_w, out_h, 3, img_out_panorama, 100);
+            }
+        } else {
+            stbi_write_jpg(outImgPath, out_w, out_h, 3, img_out_panorama, 100);
+        }
+        printf("Saved panorama to %s (Cropped width: %d px, removed black margin)\n", outImgPath, actual_w);
     }
 
     // 6. Dọn dẹp RAM

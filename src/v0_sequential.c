@@ -3,7 +3,10 @@
 // Note: All 2D and 3D arrays are flattened to 1D Row-major order arrays.
 
 #include "versions.h"
-
+#include <math.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
 
 #define BRIEF_PATCH_RADIUS 8
 #define BRIEF_COMPARISONS (DESC_LENGTH * 8)
@@ -75,12 +78,44 @@ void v0_stage1_rgb_to_gray(const unsigned char* img_in_rgb, unsigned char* img_o
     }
 }  
 
-// Lọc mờ Gaussian Blur tự động cấp phát bộ đệm trung gian
+
+
+static const int GAUSS_WT[7] = { 7, 27, 57, 74, 57, 27, 7 };
+
+// Lọc mờ Gaussian Blur 2 chiều tách rời (Horizontal + Vertical)
 void v0_stage1_gaussian_blur(unsigned char* img_gray, int width, int height) {
     const size_t npix = (size_t)width * height;
     unsigned char* tmp = (unsigned char*)malloc(npix);
     if (!tmp) return;
-    v0_stage1_gaussian_blur_preallocated(img_gray, width, height, tmp);
+
+    // Pass 1: Quét ngang (Horizontal)
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            int sum = 0;
+            for (int k = -3; k <= 3; ++k) {
+                int px = x + k;
+                if (px < 0) px = 0;
+                if (px >= width) px = width - 1;
+                sum += (int)img_gray[y * width + px] * GAUSS_WT[k + 3];
+            }
+            tmp[y * width + x] = (unsigned char)(sum >> 8);
+        }
+    }
+
+    // Pass 2: Quét dọc (Vertical)
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            int sum = 0;
+            for (int k = -3; k <= 3; ++k) {
+                int py = y + k;
+                if (py < 0) py = 0;
+                if (py >= height) py = height - 1;
+                sum += (int)tmp[py * width + x] * GAUSS_WT[k + 3];
+            }
+            img_gray[y * width + x] = (unsigned char)(sum >> 8);
+        }
+    }
+
     free(tmp);
 }
 // Function chính gọi toàn bộ quy trình Stage 1
