@@ -154,6 +154,14 @@ void helper_gaussian_blur_float(float* img_in, float* img_out, int width, int he
         }
     }
 }
+// Hàm so sánh dùng cho qsort (Sắp xếp Keypoint theo response giảm dần)
+static int compare_keypoints(const void* a, const void* b) {
+    const Keypoint* kp1 = (const Keypoint*)a;
+    const Keypoint* kp2 = (const Keypoint*)b;
+    if (kp1->response < kp2->response) return 1;
+    if (kp1->response > kp2->response) return -1;
+    return 0;
+}
 // Thuật toán Harris Corner Detector
 int v0_detect_keypoints(unsigned char* img_gray, int width, int height, Keypoint* out_kpts, int max_kpts) {
     int kpt_count = 0;
@@ -169,6 +177,19 @@ int v0_detect_keypoints(unsigned char* img_gray, int width, int height, Keypoint
     float* Sxy = (float*)calloc(num_pixels, sizeof(float));
     float* R   = (float*)calloc(num_pixels, sizeof(float));
 
+    // Mảng tạm thời để lưu TẤT CẢ các điểm thỏa mãn (không giới hạn bởi max_kpts)
+    // Cấp phát kích thước tối đa là toàn bộ ảnh (để đảm bảo an toàn, dù thực tế ít hơn nhiều)
+    Keypoint* temp_kpts = (Keypoint*)malloc(num_pixels * sizeof(Keypoint));
+    int temp_count = 0;
+
+    if (!temp_kpts || !Ixx || !Iyy || !Ixy || !Sxx || !Syy || !Sxy || !R) {
+        // Xử lý lỗi cấp phát bộ nhớ (nên free các mảng đã cấp phát trước khi return)
+        if(temp_kpts) free(temp_kpts);
+        if(Ixx) free(Ixx); if(Iyy) free(Iyy); if(Ixy) free(Ixy);
+        if(Sxx) free(Sxx); if(Syy) free(Syy); if(Sxy) free(Sxy);
+        if(R) free(R);
+        return 0;
+    }    
     // 2. Tính đạo hàm Gradients và các ma trận thành phần
     // Bỏ qua viền 1 pixel để tránh lỗi bộ nhớ
     for (int row = 1; row < height - 1; row++) {
@@ -202,7 +223,7 @@ int v0_detect_keypoints(unsigned char* img_gray, int width, int height, Keypoint
     }
 
     // 5. Thresholding và Triệt tiêu cực đại cục bộ 
-    float threshold = 1000000.0f; // Ngưỡng thực nghiệm
+    float threshold = 70000.0f; // Ngưỡng thực nghiệm
     
     // Bỏ qua viền 1 pixel để dùng được cửa sổ 3x3 kiểm tra NMS
     for (int row = 1; row < height - 1; row++) {
@@ -227,17 +248,27 @@ int v0_detect_keypoints(unsigned char* img_gray, int width, int height, Keypoint
                 }
 
                 // Nếu là cực đại cục bộ, lưu vào mảng
-                if (is_local_max == 1 && kpt_count < max_kpts) {
-                    out_kpts[kpt_count].x = (float)col;
-                    out_kpts[kpt_count].y = (float)row;
-                    out_kpts[kpt_count].response = R[idx];
-                    kpt_count++;
+                if (is_local_max == 1) {
+                    temp_kpts[temp_count].x = (float)col;
+                    temp_kpts[temp_count].y = (float)row;
+                    temp_kpts[temp_count].response = R[idx];
+                    temp_count++;
                 }
             }
         }
     }
+    // 6. Sắp xếp và chọn Top-K
+    // Sắp xếp giảm dần theo response
+    if (temp_count > 0) {
+        qsort(temp_kpts, temp_count, sizeof(Keypoint), compare_keypoints);
+    }
+    // Chỉ copy max_kpts điểm tốt nhất vào mảng kết quả out_kpts
+    kpt_count = (temp_count < max_kpts) ? temp_count : max_kpts;
+    for (int i = 0; i < kpt_count; i++) {
+        out_kpts[i] = temp_kpts[i];
+    }
 
-    // 6. Giải phóng bộ nhớ tạm
+    // 7. Giải phóng bộ nhớ tạm
     free(Ixx); free(Iyy); free(Ixy);
     free(Sxx); free(Syy); free(Sxy);
     free(R);
