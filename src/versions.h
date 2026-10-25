@@ -10,6 +10,11 @@
  * - Ảnh RGB 1D: index = (row * width + col) * 3 + channel
  */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 // Stage 1: Tiền xử lý (RGB -> Grayscale -> Blur)
 void v0_preprocess(unsigned char* img_in_rgb, unsigned char* img_out_gray, int width, int height);
 
@@ -33,5 +38,10 @@ void v0_estimate_homography(Keypoint* kptsA, Keypoint* kptsB, Match* matches, in
 void v0_warp_and_blend(unsigned char* imgA, int wA, int hA, 
                        unsigned char* imgB, int wB, int hB, 
                        float* H, unsigned char* img_out_panorama, int out_w, int out_h);
+
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // VERSIONS_H
