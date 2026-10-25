@@ -214,9 +214,17 @@ def print_ascii_table(results: list[dict]):
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Evaluate panorama stitching on dataset")
+    parser.add_argument("--out", type=str, default=None, help="Output directory path")
+    args = parser.parse_args()
+
     workspace_root = CURRENT_DIR.parents[2]
     dataset_dir = workspace_root / "data" / "dataset"
-    output_dir = workspace_root / "raw" / "output"
+    if args.out:
+        output_dir = Path(args.out).resolve()
+    else:
+        output_dir = workspace_root / "raw" / "output"
     exe_file = CURRENT_DIR.parent / "main.exe"
 
     res = evaluate_dataset(dataset_dir, output_dir, exe_file)
