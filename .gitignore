@@ -1,13 +1,39 @@
-# Binaries
+# ==========================================
+# Binaries & Compiled Objects
+# ==========================================
 *.exe
 *.o
 *.obj
+*.out
+*.dll
+*.so
+*.dylib
 
-# Test and output artifacts
+# ==========================================
+# Testing, Benchmarking & Diagnostics Scripts
+# (Excluded from main repository & report branch)
+# ==========================================
+src/test_*
+test_*
+evaluate_*
+run_*
+visualize_*
+render_*
+diagnose_*
+compare_*
+metrics/
+Group16_*
+
+# ==========================================
+# Output & Temporary Artifacts
+# ==========================================
 output/
 output_*/
 evaluation_output/
 synthetic_output/
+temp_*/
+*.tmp
+*.log
 temp_*.jpg
 test_*.jpg
 panorama_*.jpg
@@ -16,7 +42,14 @@ crop_*.jpg
 pano_*.jpg
 test.jpg
 *.csv
+!results/*.csv
 
-# Python cache
+# ==========================================
+# Python, Jupyter & IDE Cache
+# ==========================================
 __pycache__/
 *.pyc
+*.pyo
+.ipynb_checkpoints/
+.vscode/
+.idea/
