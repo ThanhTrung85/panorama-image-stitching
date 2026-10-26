@@ -1,25 +1,24 @@
 """
 compare_metrics.py
 ------------------
-So sanh 2 file CSV sinh ra boi evaluate_metrics.py.
+So sánh 2 file CSV sinh ra bởi evaluate_metrics.py (PSNR và SSIM).
 
-Su dung:
-    python metrics/compare_metrics.py ../output_1_3/output_1_3.csv ../output_1_7/output_1_7.csv
-    -> sinh file  output_1_3_compare_output_1_7.csv  (cung thu muc voi file thu nhat,
-       hoac chi dinh bang --out-dir)
+Sử dụng:
+    python metrics/compare_metrics.py file1.csv file2.csv
+    -> sinh file file1_compare_file2.csv
 
-Moi metric co 4 cot: <metric>_1, <metric>_2, <metric>_delta (= 2 - 1), <metric>_better (data1/data2/tie).
-PSNR, SSIM: cao hon = tot hon.   Blur (0..1): thap hon = net hon (it nhoe / rung).
-Dong cuoi AVERAGE tinh tren cac cap co mat o ca 2 file.
+Mỗi metric có 4 cột: <metric>_1, <metric>_2, <metric>_delta (= 2 - 1), <metric>_better (file1/file2/tie).
+PSNR, SSIM: CAO hơn = tốt hơn.
+Dòng cuối AVERAGE tính trên các cặp có mặt ở cả 2 file.
 """
 
 import argparse
 import csv
 from pathlib import Path
 
-# metric -> True neu cao hon la tot hon
-METRICS = {"psnr_db": True, "ssim": True, "blur": False}
-TIE_EPS = {"psnr_db": 0.01, "ssim": 0.0001, "blur": 0.0005}
+# metric -> True nếu cao hơn là tốt hơn
+METRICS = {"psnr_db": True, "ssim": True}
+TIE_EPS = {"psnr_db": 0.01, "ssim": 0.0001}
 
 
 def load(path: Path) -> dict:

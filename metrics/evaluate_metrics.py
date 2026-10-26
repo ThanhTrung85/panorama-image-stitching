@@ -1,27 +1,13 @@
 """
 evaluate_metrics.py
 -------------------
-Danh gia chat luong anh panorama bang 3 metric thuan toan hoc (khong dung model):
+Đánh giá chất lượng ảnh panorama bằng 2 metric chất lượng chuẩn:
+  1. PSNR (dB) - so với ảnh gốc tham chiếu (left.jpg) tại vùng ảnh A. CAO hơn = tốt hơn.
+  2. SSIM      - Gaussian window 11x11, sigma 1.5 (Wang et al. 2004). CAO hơn = tốt hơn.
 
-  1. PSNR (dB) - so voi anh trai (left.jpg) tai vung anh A trong panorama.   CAO hon = tot hon.
-  2. SSIM      - Gaussian window 11x11, sigma 1.5 (Wang et al. 2004).       CAO hon = tot hon.
-  3. Blur      - Crete-Roffet no-reference blur metric (SPIE 2007), thang 0..1,
-                 do do nhoe / rung cua toan bo panorama (bo qua vien den).  THAP hon = net hon.
-                 ~0.2-0.3: net | ~0.4: hoi mo | >0.5: nhoe/rung ro.
-                 Cot blur_ref = blur cua chinh anh goc left.jpg (de doi chieu).
-
-Cau truc thu muc dau vao (vi du raw/output_1_3):
-    <output_dir>/<group>/<site>/<size>/panorama.jpg
-Anh tham chieu:
-    <dataset_dir>/<group>/<site>/<size>/left.jpg
-
-Vi tri anh A trong panorama duoc tu dong do tim (coarse-to-fine), nen cac phien ban
-co dich canvas (offset_x/offset_y > 0) van duoc so sanh cong bang.
-
-Su dung:
-    python metrics/evaluate_metrics.py ../output_1_3
-    python metrics/evaluate_metrics.py ../output_1_3 --dataset ../../data/dataset --out ket_qua.csv
-Mac dinh ket qua luu tai: <output_dir>/<ten_thu_muc>.csv  (vd: output_1_3/output_1_3.csv)
+Sử dụng:
+    python metrics/evaluate_metrics.py <output_dir>
+    python metrics/evaluate_metrics.py <output_dir> --dataset ../../data/dataset --out ket_qua.csv
 """
 
 import argparse
@@ -40,7 +26,7 @@ FIELDS = [
     "group", "site", "size",
     "pano_w", "pano_h", "ref_w", "ref_h",
     "offset_x", "offset_y",
-    "psnr_db", "ssim", "blur", "blur_ref",
+    "psnr_db", "ssim",
     "status",
 ]
 
@@ -73,36 +59,6 @@ def compute_ssim(a: np.ndarray, b: np.ndarray, sigma: float = 1.5) -> float:
     num = (2 * mu_a * mu_b + c1) * (2 * s_ab + c2)
     den = (mu_a ** 2 + mu_b ** 2 + c1) * (s_aa + s_bb + c2)
     return float(np.mean(num / den))
-
-
-def compute_blur(gray: np.ndarray, h_size: int = 11, black_thr: float = 10.0) -> float:
-    """Crete-Roffet blur metric (0 = sharp, 1 = fully blurred).
-
-    Idea: re-blur the image with a strong 1-D box filter. A sharp image loses a lot of
-    neighbouring-pixel variation when re-blurred; an already blurred / shaken image
-    barely changes. blur = 1 - (variation lost) / (original variation), taken as the
-    max over the horizontal and vertical directions (motion blur is often directional).
-
-    Black canvas pixels are excluded (mask eroded by h_size so the box filter never
-    touches the border), otherwise the content/black edge would bias the result.
-    """
-    valid = ndimage.binary_erosion(gray > black_thr, iterations=h_size)
-    if not valid.any():
-        return float("nan")
-
-    scores = []
-    for axis in (0, 1):
-        blurred = ndimage.uniform_filter1d(gray, size=h_size, axis=axis)
-        d_f = np.abs(np.diff(gray, axis=axis))
-        d_b = np.abs(np.diff(blurred, axis=axis))
-        m = valid[1:, :] & valid[:-1, :] if axis == 0 else valid[:, 1:] & valid[:, :-1]
-        s_f = d_f[m].sum()
-        if s_f <= 0:
-            scores.append(1.0)
-            continue
-        s_v = np.maximum(0.0, d_f - d_b)[m].sum()
-        scores.append((s_f - s_v) / s_f)
-    return float(max(scores))
 
 
 # ----------------------------------------------------------------------------
@@ -157,9 +113,6 @@ def evaluate_one(pano_path: Path, left_path: Path) -> dict:
     h, w = ref.shape
     row = {"pano_w": W, "pano_h": H, "ref_w": w, "ref_h": h}
 
-    blur = compute_blur(pano)
-    blur_ref = compute_blur(ref)
-
     if H < h or W < w:
         # Panorama smaller than reference: compare the common top-left area only
         ch, cw = min(H, h), min(W, w)
@@ -176,8 +129,6 @@ def evaluate_one(pano_path: Path, left_path: Path) -> dict:
         "offset_y": oy,
         "psnr_db": round(compute_psnr(pa, ra), 4),
         "ssim": round(compute_ssim(pa, ra), 4),
-        "blur": round(blur, 4),
-        "blur_ref": round(blur_ref, 4),
         "status": status,
     })
     return row
@@ -204,13 +155,12 @@ def evaluate_folder(output_dir: Path, dataset_dir: Path) -> list[dict]:
 
         print(f"[{i:2d}/{len(panos)}] {group}/{site}/{size:<6} "
               f"PSNR={row['psnr_db']!s:>8} SSIM={row['ssim']!s:>7} "
-              f"Blur={row['blur']!s:>7} (ref {row['blur_ref']!s:>6}) "
               f"offset=({row['offset_x']},{row['offset_y']}) [{row['status']}]")
     return results
 
 
 def main():
-    ap = argparse.ArgumentParser(description="PSNR / SSIM / Blur for a panorama output folder")
+    ap = argparse.ArgumentParser(description="PSNR / SSIM evaluation for a panorama output folder")
     ap.add_argument("output_dir", type=str, help="Thu muc output (vd: ../output_1_3)")
     ap.add_argument("--dataset", type=str, default=str(DEFAULT_DATASET), help="Thu muc dataset goc chua left.jpg")
     ap.add_argument("--out", type=str, default=None, help="File CSV ket qua (mac dinh <output_dir>/<ten_thu_muc>.csv)")
@@ -233,8 +183,7 @@ def main():
     ok = [r for r in results if r["status"] != "missing_reference"]
     if ok:
         print(f"\nAVERAGE  PSNR={np.mean([r['psnr_db'] for r in ok]):.2f} dB  "
-              f"SSIM={np.mean([r['ssim'] for r in ok]):.4f}  "
-              f"Blur={np.mean([r['blur'] for r in ok]):.4f} (ref {np.mean([r['blur_ref'] for r in ok]):.4f})")
+              f"SSIM={np.mean([r['ssim'] for r in ok]):.4f}")
     print(f"Saved -> {out_csv}")
 
 
