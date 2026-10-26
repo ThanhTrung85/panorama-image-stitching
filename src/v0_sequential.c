@@ -1,4 +1,4 @@
-// Author: Nhóm 15 (Chịu trách nhiệm Stage 1 & Stage 5)
+// Author: Nhóm 15 
 // Description: C implementation of 6 image stitching stages for V0 Midterm
 // Note: All 2D and 3D arrays are flattened to 1D Row-major order arrays.
 
@@ -710,6 +710,7 @@ static bool SolveLinear8x8(double A[8][8], double b[8], double x[8]) {
         if (fabs(A[row][row]) < 1e-12) return false;
         x[row] = sum / A[row][row];
     }
+    return true;
 }
 
 // --- 5.2 ƯỚC LƯỢNG HOMOGRAPHY CƠ BẢN (DLT 4 ĐIỂM & AFFINE 3 ĐIỂM) ---
@@ -1458,6 +1459,9 @@ static inline void helper_inverse_midplane(float xm, float ym, int wA, int hA, c
 }
 
 // BƯỚC 2: Tính kích thước canvas và độ dời offset tự động
+#ifdef __cplusplus
+extern "C"
+#endif
 void v0_compute_canvas(int wA, int hA, int wB, int hB, const float* H,
                        int max_dim,
                        int* out_w, int* out_h, float* off_x, float* off_y) {
@@ -1673,6 +1677,8 @@ static void helper_seam_dp_blend(unsigned char* imgA_rgb, int wA, int hA,
     const int bw = max_ox - min_ox + 1;
     const int bh = max_oy - min_oy + 1;
     const size_t npix = (size_t)bw * bh;
+    const float MOVE_PEN = 2.0f;
+    const float RAMP = (float)((bw / 2 > 60) ? ((bw / 2 < 220) ? bw / 2 : 220) : 60);
 
     float* delta_raw = (float*)calloc(npix * 3, sizeof(float));
     float* mask_ov   = (float*)calloc(npix, sizeof(float));
@@ -1742,7 +1748,6 @@ static void helper_seam_dp_blend(unsigned char* imgA_rgb, int wA, int hA,
     }
 
     // 3. Quy hoạch động tìm đường cắt chi phí nhỏ nhất (mỗi hàng dịch tối đa ±1 px)
-    const float MOVE_PEN = 2.0f;
     for (int y = 0; y < bh; ++y) {
         for (int x = lo[y]; x <= hi[y]; ++x) {
             size_t b = (size_t)y * bw + x;
@@ -1775,7 +1780,6 @@ static void helper_seam_dp_blend(unsigned char* imgA_rgb, int wA, int hA,
 
     // 4. Làm mượt dải tần số thấp (độ sáng/màu nền) rồi bù quanh đường cắt
     helper_separable_blur_overlap(delta_raw, mask_ov, delta_low, bw, bh, blur_radius);
-    const float RAMP = (float)((bw / 2 > 60) ? ((bw / 2 < 220) ? bw / 2 : 220) : 60);
     for (int y = 0; y < bh; ++y) {
         if (sx[y] < 0) continue;
         for (int x = lo[y]; x <= hi[y]; ++x) {
