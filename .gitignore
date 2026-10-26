@@ -5,10 +5,17 @@
 
 # Test and output artifacts
 output/
+output_*/
 evaluation_output/
 synthetic_output/
 temp_*.jpg
 test_*.jpg
+panorama_*.jpg
+viz_*.jpg
+crop_*.jpg
+pano_*.jpg
+test.jpg
+*.csv
 
 # Python cache
 __pycache__/
