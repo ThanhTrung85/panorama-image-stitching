@@ -107,6 +107,7 @@ int main(int argc, char** argv) {
     const char* rightPath      = (argc > 2) ? argv[2] : "../../data/dataset/standard/site_01/large/right.jpg";
     const char* outWhitePath   = (argc > 3) ? argv[3] : "panorama_white_bg.jpg";
     const char* outOutlinePath = (argc > 4) ? argv[4] : "panorama_outlined.jpg";
+    const char* outCsvPath     = (argc > 5) ? argv[5] : "stage5_inliers.csv";
 
     int wA, hA, cA, wB, hB, cB;
     unsigned char* imgA_rgb = stbi_load(leftPath, &wA, &hA, &cA, 3);
@@ -148,6 +149,21 @@ int main(int argc, char** argv) {
 
     /* Stage 4: Matching */
     int nMatches = v0_match_features(descA, nA, descB, nB, matches, MAX_MATCHES);
+    int potential_inliers = 0;
+    for (int i = 0; i < nMatches; ++i) {
+        Keypoint* pA = &kptsA[matches[i].queryIdx];
+        Keypoint* pB = &kptsB[matches[i].trainIdx];
+        double dx = pA->x - pB->x;
+        double dy = pA->y - pB->y;
+        if (dx >= 900.0 && dx <= 1250.0 && fabs(dy) <= 60.0) {
+            potential_inliers++;
+            if (potential_inliers <= 5) {
+                printf("  [Potential #%d] A(%.1f, %.1f) <-> B(%.1f, %.1f) | dx=%.1f, dy=%.1f | dist=%.2f\n",
+                       potential_inliers, pA->x, pA->y, pB->x, pB->y, dx, dy, matches[i].distance);
+            }
+        }
+    }
+    printf("Total matches: %d, Potential inliers with dx in [900, 1250] & |dy|<=60: %d\n", nMatches, potential_inliers);
 
     /* Stage 5: Homography PROSAC */
     v0_estimate_homography(kptsA, kptsB, matches, nMatches, H);
@@ -164,6 +180,39 @@ int main(int argc, char** argv) {
     printf("         Outliers bi loai     : %d\n", nMatches - nInliers);
     printf("H = [%10.5f %10.5f %10.3f]\n    [%10.5f %10.5f %10.3f]\n    [%10.7f %10.7f %10.5f]\n",
            H[0], H[1], H[2], H[3], H[4], H[5], H[6], H[7], H[8]);
+
+    /* In ra danh sach va ghi file CSV cac keypoint inlier Stage 5 */
+    FILE* f_csv = fopen(outCsvPath, "w");
+    if (f_csv) {
+        fprintf(f_csv, "id,xA,yA,xB,yB,error_px\n");
+    }
+    printf("\n================ DANH SACH KEYPOINTS STAGE 5 (INLIERS) ================\n");
+    printf("%-4s | %-18s | %-18s | %-10s\n", "ID", "Left (xA, yA)", "Right (xB, yB)", "Sai so (px)");
+    printf("-----------------------------------------------------------------------\n");
+    int inlier_idx = 0;
+    for (int i = 0; i < nMatches; ++i) {
+        if (is_inlier[i]) {
+            inlier_idx++;
+            const Keypoint* pA = &kptsA[matches[i].queryIdx];
+            const Keypoint* pB = &kptsB[matches[i].trainIdx];
+            double xb = (double)pB->x, yb = (double)pB->y;
+            double w = H[6] * xb + H[7] * yb + H[8];
+            double u = (H[0] * xb + H[1] * yb + H[2]) / w;
+            double v = (H[3] * xb + H[4] * yb + H[5]) / w;
+            double err = sqrt((u - (double)pA->x) * (u - (double)pA->x) + (v - (double)pA->y) * (v - (double)pA->y));
+            printf("%-4d | (%8.2f, %8.2f) | (%8.2f, %8.2f) | %6.2f px\n",
+                   inlier_idx, (double)pA->x, (double)pA->y, xb, yb, err);
+            if (f_csv) {
+                fprintf(f_csv, "%d,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                        inlier_idx, (double)pA->x, (double)pA->y, xb, yb, err);
+            }
+        }
+    }
+    printf("-----------------------------------------------------------------------\n");
+    if (f_csv) {
+        fclose(f_csv);
+        printf("-> Da ghi danh sach inlier vao file: %s\n", outCsvPath);
+    }
 
     /* =========================================================================
      * BƯỚC 2: TÍNH TOÁN CANVAS TỰ ĐỘNG & TỌA ĐỘ 4 GÓC ẢNH B

@@ -278,6 +278,39 @@ static bool SolveDLT4Points(const double src[4][2], const double dst[4][2], doub
     return true;
 }
 
+// Giai ma tran Affine 6-DOF tu 3 cap diem khong thang hang (triet tieu suy bien projective)
+static bool SolveAffine3Points(const double src[3][2], const double dst[3][2], double H[9]) {
+    double x1 = src[0][0], y1 = src[0][1];
+    double x2 = src[1][0], y2 = src[1][1];
+    double x3 = src[2][0], y3 = src[2][1];
+
+    double u1 = dst[0][0], v1 = dst[0][1];
+    double u2 = dst[1][0], v2 = dst[1][1];
+    double u3 = dst[2][0], v3 = dst[2][1];
+
+    double det = (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3);
+    if (fabs(det) < 1.0) return false;
+    double invDet = 1.0 / det;
+
+    double dx1 = x1 - x3, dy1 = y1 - y3;
+    double dx2 = x2 - x3, dy2 = y2 - y3;
+    double du1 = u1 - u3, du2 = u2 - u3;
+    double dv1 = v1 - v3, dv2 = v2 - v3;
+
+    double a11 = (du1 * dy2 - du2 * dy1) * invDet;
+    double a12 = (dx1 * du2 - dx2 * du1) * invDet;
+    double tx  = u3 - a11 * x3 - a12 * y3;
+
+    double a21 = (dv1 * dy2 - dv2 * dy1) * invDet;
+    double a22 = (dx1 * dv2 - dx2 * dv1) * invDet;
+    double ty  = v3 - a21 * x3 - a22 * y3;
+
+    H[0] = a11; H[1] = a12; H[2] = tx;
+    H[3] = a21; H[4] = a22; H[5] = ty;
+    H[6] = 0.0; H[7] = 0.0; H[8] = 1.0;
+    return true;
+}
+
 // Kiểm tra tính hợp lệ về mặt hình học của ma trận Homography:
 // Bảo đảm không bị lật ngược (đảo lộn), không biến dạng méo mó quá mức, và bảo toàn hình học panorama tự nhiên
 static int CheckHomographyValid(const double H[9], double wB, double hB) {
@@ -419,14 +452,39 @@ static bool RefineHomographyAllInliers(const Keypoint* kptsA, const Keypoint* kp
     double s_src = sqrt(2.0) / dist_src;
     double s_dst = sqrt(2.0) / dist_dst;
 
-    // 2. Thiết lập hệ phương trình chuẩn tắc (Normal Equations): (A^T * A) * h_8 = A^T * b
+    // 2. Phân bố mật độ theo lưới 4x4 để cân bằng trọng số không gian (Spatial Cell Balancing)
+    int cell_counts[4][4] = {{0}};
+    double cell_w = (approx_wB > 10.0) ? (approx_wB / 4.0) : 250.0;
+    double cell_h = (approx_hB > 10.0) ? (approx_hB / 4.0) : 250.0;
+    for (int i = 0; i < num_inliers; ++i) {
+        int idx = inlier_indices[i];
+        double xb = (double)kptsB[matches[idx].trainIdx].x;
+        double yb = (double)kptsB[matches[idx].trainIdx].y;
+        int col = (int)(xb / cell_w);
+        int row = (int)(yb / cell_h);
+        if (col < 0) col = 0; if (col > 3) col = 3;
+        if (row < 0) row = 0; if (row > 3) row = 3;
+        cell_counts[row][col]++;
+    }
+
+    // Thiết lập hệ phương trình chuẩn tắc (Normal Equations): (A^T * W * A) * h_8 = A^T * W * b
     double M_norm[8][8] = {{0}};
     double b_norm[8] = {0};
 
     for (int i = 0; i < num_inliers; ++i) {
         int idx = inlier_indices[i];
-        double x = ((double)kptsB[matches[idx].trainIdx].x - cx_src) * s_src;
-        double y = ((double)kptsB[matches[idx].trainIdx].y - cy_src) * s_src;
+        double orig_xb = (double)kptsB[matches[idx].trainIdx].x;
+        double orig_yb = (double)kptsB[matches[idx].trainIdx].y;
+        int col = (int)(orig_xb / cell_w);
+        int row = (int)(orig_yb / cell_h);
+        if (col < 0) col = 0; if (col > 3) col = 3;
+        if (row < 0) row = 0; if (row > 3) row = 3;
+        int cell_cnt = cell_counts[row][col];
+        // Trọng số nghịch đảo căn bậc hai mật độ: ô càng đông thì mỗi điểm giảm trọng số, ô thưa thì giữ trọng số cao
+        double wt = (cell_cnt > 0) ? (1.0 / sqrt((double)cell_cnt)) : 1.0;
+
+        double x = (orig_xb - cx_src) * s_src;
+        double y = (orig_yb - cy_src) * s_src;
         double u = ((double)kptsA[matches[idx].queryIdx].x - cx_dst) * s_dst;
         double v = ((double)kptsA[matches[idx].queryIdx].y - cy_dst) * s_dst;
 
@@ -440,9 +498,9 @@ static bool RefineHomographyAllInliers(const Keypoint* kptsA, const Keypoint* kp
 
         for (int r = 0; r < 8; ++r) {
             for (int c = 0; c < 8; ++c) {
-                M_norm[r][c] += r1[r] * r1[c] + r2[r] * r2[c];
+                M_norm[r][c] += wt * (r1[r] * r1[c] + r2[r] * r2[c]);
             }
-            b_norm[r] += r1[r] * rhs1 + r2[r] * rhs2;
+            b_norm[r] += wt * (r1[r] * rhs1 + r2[r] * rhs2);
         }
     }
 
@@ -499,7 +557,7 @@ static bool RefineHomographyAllInliers(const Keypoint* kptsA, const Keypoint* kp
     double sum_xx = 0, sum_yy = 0, sum_xy = 0, sum_x = 0, sum_y = 0;
     double sum_xu = 0, sum_yu = 0, sum_u = 0;
     double sum_xv = 0, sum_yv = 0, sum_v = 0;
-    double N = (double)num_inliers;
+    double N = 0.0;
 
     for (int i = 0; i < num_inliers; ++i) {
         int idx = inlier_indices[i];
@@ -508,10 +566,18 @@ static bool RefineHomographyAllInliers(const Keypoint* kptsA, const Keypoint* kp
         double xa = (double)kptsA[matches[idx].queryIdx].x;
         double ya = (double)kptsA[matches[idx].queryIdx].y;
 
-        sum_xx += xb * xb; sum_yy += yb * yb; sum_xy += xb * yb;
-        sum_x  += xb;      sum_y  += yb;
-        sum_xu += xb * xa; sum_yu += yb * xa; sum_u  += xa;
-        sum_xv += xb * ya; sum_yv += yb * ya; sum_v  += ya;
+        int col = (int)(xb / cell_w);
+        int row = (int)(yb / cell_h);
+        if (col < 0) col = 0; if (col > 3) col = 3;
+        if (row < 0) row = 0; if (row > 3) row = 3;
+        int cell_cnt = cell_counts[row][col];
+        double wt = (cell_cnt > 0) ? (1.0 / sqrt((double)cell_cnt)) : 1.0;
+
+        sum_xx += wt * xb * xb; sum_yy += wt * yb * yb; sum_xy += wt * xb * yb;
+        sum_x  += wt * xb;      sum_y  += wt * yb;
+        sum_xu += wt * xb * xa; sum_yu += wt * yb * xa; sum_u  += wt * xa;
+        sum_xv += wt * xb * ya; sum_yv += wt * yb * ya; sum_v  += wt * ya;
+        N      += wt;
     }
     free(inlier_indices);
 
@@ -1610,6 +1676,62 @@ int v0_stage5_count_inliers(const Keypoint* kptsA, const Keypoint* kptsB,
     return curInliers;
 }
 
+// Function riêng 5.2b: Chấm điểm bao phủ không gian (Spatial Grid Coverage Scoring)
+// Chia ảnh B thành lưới 4x4 ô. Giả thuyết tốt là giả thuyết có inlier trải đều qua nhiều ô lưới,
+// thay vì tất cả inlier bị dồn cục vào 1-2 ô nhỏ.
+static double v0_stage5_score_spatial_coverage(const Keypoint* kptsA, const Keypoint* kptsB, 
+                                               const Match* matches, int num_matches, 
+                                               const double H[9], double threshSq,
+                                               double approx_wB, double approx_hB,
+                                               int* out_inliers) {
+    int cell_counts[4][4] = {{0}};
+    int total_inliers = 0;
+    double cell_w = (approx_wB > 10.0) ? (approx_wB / 4.0) : 250.0;
+    double cell_h = (approx_hB > 10.0) ? (approx_hB / 4.0) : 250.0;
+
+    for (int j = 0; j < num_matches; ++j) {
+        const Match* m = &matches[j];
+        double xb = (double)kptsB[m->trainIdx].x;
+        double yb = (double)kptsB[m->trainIdx].y;
+        double xa = (double)kptsA[m->queryIdx].x;
+        double ya = (double)kptsA[m->queryIdx].y;
+
+        double w = H[6] * xb + H[7] * yb + H[8];
+        if (fabs(w) < 1e-7) continue;
+
+        double u = (H[0] * xb + H[1] * yb + H[2]) / w;
+        double v = (H[3] * xb + H[4] * yb + H[5]) / w;
+
+        double dx = u - xa;
+        double dy = v - ya;
+        double distSq = dx * dx + dy * dy;
+
+        if (distSq <= threshSq) {
+            total_inliers++;
+            int col = (int)(xb / cell_w);
+            int row = (int)(yb / cell_h);
+            if (col < 0) col = 0; if (col > 3) col = 3;
+            if (row < 0) row = 0; if (row > 3) row = 3;
+            cell_counts[row][col]++;
+        }
+    }
+    if (out_inliers) *out_inliers = total_inliers;
+
+    int occupied_cells = 0;
+    int capped_inliers = 0;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (cell_counts[r][c] > 0) {
+                occupied_cells++;
+                // Giới hạn đóng góp tối đa mỗi ô để tránh 1 ô dày đặc lấn át toàn cục
+                capped_inliers += (cell_counts[r][c] > 12) ? 12 : cell_counts[r][c];
+            }
+        }
+    }
+    // Điểm số kết hợp: số inliers đã cân bằng + thưởng độ phủ đa dạng ô không gian
+    return (double)capped_inliers + (double)occupied_cells * 4.0;
+}
+
 // Forward declaration
 void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Match* matches, int num_matches, float* out_H, int max_iters);
 
@@ -1623,7 +1745,7 @@ static int CompareMatchesAsc(const void* a, const void* b) {
     return 0;
 }
 
-// Function riêng 5.3: Ước lượng Homography bằng PROSAC (Progressive Sample Consensus dựa trên Match Ranking)
+// Function riêng 5.3: Ước lượng Homography bằng PROSAC (Progressive Sample Consensus dựa trên Match Ranking & Phân bố không gian)
 void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Match* matches, int num_matches, float* out_H, int max_iters) {
     // Khởi tạo ma trận đơn vị 3x3
     out_H[0] = 1.0f; out_H[1] = 0.0f; out_H[2] = 0.0f;
@@ -1653,10 +1775,13 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
     double thresh = (max_xB >= 2000.0) ? 5.5 : ((max_xB >= 1000.0) ? 4.5 : 3.5);
     const double threshSq = thresh * thresh;
     int bestInliers = 0;
+    double bestSpatialScore = 0.0;
     double bestH[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 
     int pool_size = 4;
-    int iters_for_pool = (max_iters / num_matches > 0) ? (max_iters / num_matches) : 1;
+    int iters_for_pool = (max_iters / (num_matches * 2) > 0) ? (max_iters / (num_matches * 2)) : 1;
+    double min_sample_dist = (approx_wB >= 2000.0) ? 15.0 : 8.0; // Khoảng cách tối thiểu tránh điểm trùng lặp
+    double min_dist_sq = min_sample_dist * min_sample_dist;
 
     for (int iter = 0; iter < max_iters; ++iter) {
         if (iter > 0 && (iter % iters_for_pool == 0) && pool_size < num_matches) {
@@ -1664,39 +1789,70 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
         }
 
         int sample_idx[4];
-        if (pool_size > 4) {
-            sample_idx[3] = pool_size - 1;
-            int picked = 0;
-            while (picked < 3) {
-                int cand = (int)(RandLCG(&rng) % (uint32_t)(pool_size - 1));
-                bool dup = false;
-                for (int k = 0; k < picked; ++k) {
-                    if (sample_idx[k] == cand) { dup = true; break; }
-                }
-                if (!dup) sample_idx[picked++] = cand;
-            }
-        } else {
-            sample_idx[0] = 0; sample_idx[1] = 1; sample_idx[2] = 2; sample_idx[3] = 3;
-        }
-
         double srcPts[4][2], dstPts[4][2];
-        for (int k = 0; k < 4; ++k) {
-            const Match* m = &sorted_matches[sample_idx[k]];
-            const Keypoint* pB = &kptsB[m->trainIdx];
-            const Keypoint* pA = &kptsA[m->queryIdx];
-            srcPts[k][0] = (double)pB->x; srcPts[k][1] = (double)pB->y;
-            dstPts[k][0] = (double)pA->x; dstPts[k][1] = (double)pA->y;
+        bool spatial_ok = false;
+
+        for (int retry = 0; retry < 15 && !spatial_ok; ++retry) {
+            if (pool_size > 4 && pool_size < num_matches && (iter % 3 != 0)) {
+                sample_idx[3] = pool_size - 1;
+                int picked = 0;
+                while (picked < 3) {
+                    int cand = (int)(RandLCG(&rng) % (uint32_t)(pool_size - 1));
+                    bool dup = false;
+                    for (int k = 0; k < picked; ++k) {
+                        if (sample_idx[k] == cand) { dup = true; break; }
+                    }
+                    if (!dup) sample_idx[picked++] = cand;
+                }
+            } else {
+                int picked = 0;
+                while (picked < 4) {
+                    int cand = (int)(RandLCG(&rng) % (uint32_t)pool_size);
+                    bool dup = false;
+                    for (int k = 0; k < picked; ++k) {
+                        if (sample_idx[k] == cand) { dup = true; break; }
+                    }
+                    if (!dup) sample_idx[picked++] = cand;
+                }
+            }
+
+            for (int k = 0; k < 4; ++k) {
+                const Match* m = &sorted_matches[sample_idx[k]];
+                const Keypoint* pB = &kptsB[m->trainIdx];
+                const Keypoint* pA = &kptsA[m->queryIdx];
+                srcPts[k][0] = (double)pB->x; srcPts[k][1] = (double)pB->y;
+                dstPts[k][0] = (double)pA->x; dstPts[k][1] = (double)pA->y;
+            }
+
+            // Kiểm tra 4 điểm không bị trùng lặp hoặc dồn cục quá gần (< 8-15 px)
+            spatial_ok = true;
+            for (int i = 0; i < 4 && spatial_ok; ++i) {
+                for (int j = i + 1; j < 4; ++j) {
+                    double dxb = srcPts[i][0] - srcPts[j][0];
+                    double dyb = srcPts[i][1] - srcPts[j][1];
+                    if (dxb * dxb + dyb * dyb < min_dist_sq) { spatial_ok = false; break; }
+                }
+            }
+            if (pool_size <= 6) spatial_ok = true; // Ở các mẫu đầu tiên cho phép lấy
         }
 
         double curH[9];
-        if (SolveDLT4Points(srcPts, dstPts, curH)) {
-            if (IsValidHomography(curH, approx_wB, approx_hB)) {
-                int curInliers = v0_stage5_count_inliers(kptsA, kptsB, sorted_matches, num_matches, curH, threshSq);
-                if (curInliers > bestInliers) {
-                    bestInliers = curInliers;
-                    memcpy(bestH, curH, sizeof(curH));
-                    if (bestInliers >= (int)(0.80 * num_matches)) break;
-                }
+        bool h_ok = false;
+        if (SolveDLT4Points(srcPts, dstPts, curH) && IsValidHomography(curH, approx_wB, approx_hB)) {
+            h_ok = true;
+        } else if (SolveAffine3Points(srcPts, dstPts, curH) && IsValidHomography(curH, approx_wB, approx_hB)) {
+            h_ok = true;
+        }
+
+        if (h_ok) {
+            int curInliers = 0;
+            double curScore = v0_stage5_score_spatial_coverage(kptsA, kptsB, sorted_matches, num_matches,
+                                                               curH, threshSq, approx_wB, approx_hB, &curInliers);
+            if (curScore > bestSpatialScore) {
+                bestSpatialScore = curScore;
+                bestInliers = curInliers;
+                memcpy(bestH, curH, sizeof(curH));
+                if (bestInliers >= (int)(0.80 * num_matches)) break;
             }
         }
     }
