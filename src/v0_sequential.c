@@ -93,686 +93,6 @@ static inline int ClampInt(int val, int low, int high) {
     return val;
 }
 
-// Bộ sinh số giả ngẫu nhiên LCG (Linear Congruential Generator) xác định
-// Đảm bảo cùng seed cho ra đúng chuỗi chỉ số trên mọi hệ điều hành CPU và GPU
-static inline uint32_t RandLCG(uint32_t* state) {
-    *state = (*state * 1664525u + 1013904223u);
-    return *state;
-}
-
-// Kiểm tra 3 điểm thẳng hàng bằng định thức (diện tích tam giác x 2)
-static inline bool AreCollinear(double x1, double y1, double x2, double y2, double x3, double y3) {
-    double cross = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1);
-    return fabs(cross) < 1e-4;
-}
-
-// Kiểm tra trong 4 điểm có 3 điểm nào thẳng hàng hay không (điều kiện suy biến)
-static bool CheckDegenerate(const double pts[4][2]) {
-    for (int i = 0; i < 4; ++i) {
-        for (int j = i + 1; j < 4; ++j) {
-            for (int k = j + 1; k < 4; ++k) {
-                if (AreCollinear(pts[i][0], pts[i][1],
-                                 pts[j][0], pts[j][1],
-                                 pts[k][0], pts[k][1])) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-// Khử Gauss giải hệ phương trình tuyến tính A * x = b kích thước 8x8 kèm Partial Pivoting
-static bool SolveLinear8x8(double A[8][8], double b[8], double x[8]) {
-    const int N = 8;
-    for (int col = 0; col < N; ++col) {
-        int maxRow = col;
-        double maxVal = fabs(A[col][col]);
-        for (int row = col + 1; row < N; ++row) {
-            double v = fabs(A[row][col]);
-            if (v > maxVal) {
-                maxVal = v;
-                maxRow = row;
-            }
-        }
-        if (maxVal < 1e-12) return false; // Ma trận suy biến
-
-        if (maxRow != col) {
-            for (int k = col; k < N; ++k) {
-                double tmp = A[col][k];
-                A[col][k] = A[maxRow][k];
-                A[maxRow][k] = tmp;
-            }
-            double tmpB = b[col];
-            b[col] = b[maxRow];
-            b[maxRow] = tmpB;
-        }
-
-        for (int row = col + 1; row < N; ++row) {
-            double factor = A[row][col] / A[col][col];
-            for (int k = col; k < N; ++k) {
-                A[row][k] -= factor * A[col][k];
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-
-    for (int row = N - 1; row >= 0; --row) {
-        double sum = b[row];
-        for (int k = row + 1; k < N; ++k) {
-            sum -= A[row][k] * x[k];
-        }
-        if (fabs(A[row][row]) < 1e-12) return false;
-        x[row] = sum / A[row][row];
-    }
-    return true;
-}
-
-// Giải DLT (Direct Linear Transform) tìm ma trận Homography 3x3 từ 4 cặp điểm (src -> dst)
-// Áp dụng chuẩn hóa tọa độ Hartley (Hartley Normalization) để triệt tiêu số điều kiện xấu và mất mát độ chính xác
-static bool SolveDLT4Points(const double src[4][2], const double dst[4][2], double H[9]) {
-    if (CheckDegenerate(src) || CheckDegenerate(dst)) {
-        return false;
-    }
-
-    // 1. Hartley Normalization
-    double cx_src = 0.0, cy_src = 0.0;
-    double cx_dst = 0.0, cy_dst = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        cx_src += src[i][0];
-        cy_src += src[i][1];
-        cx_dst += dst[i][0];
-        cy_dst += dst[i][1];
-    }
-    cx_src *= 0.25; cy_src *= 0.25;
-    cx_dst *= 0.25; cy_dst *= 0.25;
-
-    double dist_src = 0.0, dist_dst = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        double dx_s = src[i][0] - cx_src;
-        double dy_s = src[i][1] - cy_src;
-        dist_src += sqrt(dx_s * dx_s + dy_s * dy_s);
-
-        double dx_d = dst[i][0] - cx_dst;
-        double dy_d = dst[i][1] - cy_dst;
-        dist_dst += sqrt(dx_d * dx_d + dy_d * dy_d);
-    }
-    dist_src *= 0.25;
-    dist_dst *= 0.25;
-
-    if (dist_src < 1e-4 || dist_dst < 1e-4) return false;
-
-    double s_src = sqrt(2.0) / dist_src;
-    double s_dst = sqrt(2.0) / dist_dst;
-
-    double n_src[4][2], n_dst[4][2];
-    for (int i = 0; i < 4; ++i) {
-        n_src[i][0] = (src[i][0] - cx_src) * s_src;
-        n_src[i][1] = (src[i][1] - cy_src) * s_src;
-        n_dst[i][0] = (dst[i][0] - cx_dst) * s_dst;
-        n_dst[i][1] = (dst[i][1] - cy_dst) * s_dst;
-    }
-
-    double A[8][8] = {{0}};
-    double b[8] = {0};
-    double sol[8] = {0};
-
-    for (int i = 0; i < 4; ++i) {
-        double x = n_src[i][0], y = n_src[i][1];
-        double u = n_dst[i][0], v = n_dst[i][1];
-
-        A[2 * i][0] = x;
-        A[2 * i][1] = y;
-        A[2 * i][2] = 1.0;
-        A[2 * i][6] = -u * x;
-        A[2 * i][7] = -u * y;
-        b[2 * i]    = u;
-
-        A[2 * i + 1][3] = x;
-        A[2 * i + 1][4] = y;
-        A[2 * i + 1][5] = 1.0;
-        A[2 * i + 1][6] = -v * x;
-        A[2 * i + 1][7] = -v * y;
-        b[2 * i + 1]    = v;
-    }
-
-    if (!SolveLinear8x8(A, b, sol)) {
-        return false;
-    }
-
-    double H_norm[9];
-    for (int i = 0; i < 8; ++i) H_norm[i] = sol[i];
-    H_norm[8] = 1.0;
-
-    // Denormalize: H = T_dst^-1 * H_norm * T_src
-    double M[9];
-    M[0] = H_norm[0] * s_src;
-    M[1] = H_norm[1] * s_src;
-    M[2] = H_norm[0] * (-s_src * cx_src) + H_norm[1] * (-s_src * cy_src) + H_norm[2];
-
-    M[3] = H_norm[3] * s_src;
-    M[4] = H_norm[4] * s_src;
-    M[5] = H_norm[3] * (-s_src * cx_src) + H_norm[4] * (-s_src * cy_src) + H_norm[5];
-
-    M[6] = H_norm[6] * s_src;
-    M[7] = H_norm[7] * s_src;
-    M[8] = H_norm[6] * (-s_src * cx_src) + H_norm[7] * (-s_src * cy_src) + H_norm[8];
-
-    double inv_s_dst = 1.0 / s_dst;
-    H[0] = inv_s_dst * M[0] + cx_dst * M[6];
-    H[1] = inv_s_dst * M[1] + cx_dst * M[7];
-    H[2] = inv_s_dst * M[2] + cx_dst * M[8];
-
-    H[3] = inv_s_dst * M[3] + cy_dst * M[6];
-    H[4] = inv_s_dst * M[4] + cy_dst * M[7];
-    H[5] = inv_s_dst * M[5] + cy_dst * M[8];
-
-    H[6] = M[6];
-    H[7] = M[7];
-    H[8] = M[8];
-
-    if (fabs(H[8]) > 1e-10) {
-        double inv_h8 = 1.0 / H[8];
-        for (int i = 0; i < 9; ++i) H[i] *= inv_h8;
-    }
-    return true;
-}
-
-// Giai ma tran Affine 6-DOF tu 3 cap diem khong thang hang (triet tieu suy bien projective)
-static bool SolveAffine3Points(const double src[3][2], const double dst[3][2], double H[9]) {
-    double x1 = src[0][0], y1 = src[0][1];
-    double x2 = src[1][0], y2 = src[1][1];
-    double x3 = src[2][0], y3 = src[2][1];
-
-    double u1 = dst[0][0], v1 = dst[0][1];
-    double u2 = dst[1][0], v2 = dst[1][1];
-    double u3 = dst[2][0], v3 = dst[2][1];
-
-    double det = (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3);
-    if (fabs(det) < 1.0) return false;
-    double invDet = 1.0 / det;
-
-    double dx1 = x1 - x3, dy1 = y1 - y3;
-    double dx2 = x2 - x3, dy2 = y2 - y3;
-    double du1 = u1 - u3, du2 = u2 - u3;
-    double dv1 = v1 - v3, dv2 = v2 - v3;
-
-    double a11 = (du1 * dy2 - du2 * dy1) * invDet;
-    double a12 = (dx1 * du2 - dx2 * du1) * invDet;
-    double tx  = u3 - a11 * x3 - a12 * y3;
-
-    double a21 = (dv1 * dy2 - dv2 * dy1) * invDet;
-    double a22 = (dx1 * dv2 - dx2 * dv1) * invDet;
-    double ty  = v3 - a21 * x3 - a22 * y3;
-
-    H[0] = a11; H[1] = a12; H[2] = tx;
-    H[3] = a21; H[4] = a22; H[5] = ty;
-    H[6] = 0.0; H[7] = 0.0; H[8] = 1.0;
-    return true;
-}
-
-// Kiểm tra tính hợp lệ về mặt hình học của ma trận Homography:
-// Bảo đảm không bị lật ngược (đảo lộn), không biến dạng méo mó quá mức, và bảo toàn hình học panorama tự nhiên
-static int CheckHomographyValid(const double H[9], double wB, double hB) {
-    for (int i = 0; i < 9; ++i) {
-        if (!isfinite(H[i])) return 1;
-    }
-
-    // 1. Không bị lật gương hoặc đảo chiều (H[0] > 0, H[4] > 0)
-    if (H[0] <= 0.20 || H[4] <= 0.20) return 2;
-
-    // 2. Camera panning scale check (cho phép zoom nhẹ hoặc perspective keystoning)
-    double sx = sqrt(H[0] * H[0] + H[3] * H[3]);
-    double sy = sqrt(H[1] * H[1] + H[4] * H[4]);
-    if (sx < 0.60 || sx > 1.60 || sy < 0.60 || sy > 1.60) return 3;
-    if (fabs(sx - sy) > 0.40) return 4;
-
-    // 3. Giới hạn độ méo/xoay (Shear): Với camera chụp panorama thông thường, hai trục tọa độ cảm biến vuông góc (dot_axes ~ 0)
-    double dot_axes = (H[0] * H[1] + H[3] * H[4]) / (sx * sy);
-    if (fabs(dot_axes) > 0.22) return 5; // Góc lệch trục không quá 12 độ
-    if (fabs(H[1]) > 0.28 || fabs(H[3]) > 0.28) return 5; // Giới hạn thành phần shear ngang và dọc
-
-    // 4. Định thức affine
-    double det_aff = H[0] * H[4] - H[1] * H[3];
-    if (det_aff < 0.25 || det_aff > 2.50) return 6;
-
-    // 5. Kiểm tra 4 góc ảnh B khi chiếu sang ảnh A
-    double corners[4][2] = {
-        { 0.0, 0.0 },
-        { wB,  0.0 },
-        { wB,  hB  },
-        { 0.0, hB  }
-    };
-    double proj[4][2];
-
-    for (int i = 0; i < 4; ++i) {
-        double w = H[6] * corners[i][0] + H[7] * corners[i][1] + H[8];
-        if (w < 0.20 || w > 4.0) return 7;
-        proj[i][0] = (H[0] * corners[i][0] + H[1] * corners[i][1] + H[2]) / w;
-        proj[i][1] = (H[3] * corners[i][0] + H[4] * corners[i][1] + H[5]) / w;
-    }
-
-    // 6. Kiểm tra tính lồi và bảo toàn hướng quay (cross product > 0)
-    for (int i = 0; i < 4; ++i) {
-        int next = (i + 1) % 4;
-        int next2 = (i + 2) % 4;
-        double dx1 = proj[next][0] - proj[i][0];
-        double dy1 = proj[next][1] - proj[i][1];
-        double dx2 = proj[next2][0] - proj[next][0];
-        double dy2 = proj[next2][1] - proj[next][1];
-        double cross = dx1 * dy2 - dy1 * dx2;
-        if (cross <= 0.0) return 8;
-    }
-
-    // 7. Diện tích tứ giác chiếu
-    double area = 0.5 * (
-        (proj[0][0]*proj[1][1] - proj[1][0]*proj[0][1]) +
-        (proj[1][0]*proj[2][1] - proj[2][0]*proj[1][1]) +
-        (proj[2][0]*proj[3][1] - proj[3][0]*proj[2][1]) +
-        (proj[3][0]*proj[0][1] - proj[0][0]*proj[3][1])
-    );
-    double orig_area = wB * hB;
-    if (area < 0.20 * orig_area || area > 4.00 * orig_area) return 9;
-
-    return 0; // Hợp lệ
-}
-
-static bool IsValidHomography(const double H[9], double wB, double hB) {
-    return CheckHomographyValid(H, wB, hB) == 0;
-}
-
-// Ước lượng lại ma trận Homography dựa trên TOÀN BỘ tập Inliers bằng Overdetermined DLT (Bình phương tối thiểu Least Squares)
-// Thay vì chỉ giữ ma trận từ 4 điểm ngẫu nhiên, phương pháp này tối ưu hóa sai số trung bình trên hàng trăm điểm inliers.
-static bool RefineHomographyAllInliers(const Keypoint* kptsA, const Keypoint* kptsB, 
-                                       const Match* matches, int num_matches, 
-                                       const double initH[9], double threshSq, 
-                                       double approx_wB, double approx_hB, double outH[9]) {
-    if (num_matches < 4) return false;
-
-    int* inlier_indices = (int*)malloc((size_t)num_matches * sizeof(int));
-    if (!inlier_indices) return false;
-    int num_inliers = 0;
-
-    for (int j = 0; j < num_matches; ++j) {
-        const Match* m = &matches[j];
-        double xb = (double)kptsB[m->trainIdx].x;
-        double yb = (double)kptsB[m->trainIdx].y;
-        double xa = (double)kptsA[m->queryIdx].x;
-        double ya = (double)kptsA[m->queryIdx].y;
-
-        double w = initH[6] * xb + initH[7] * yb + initH[8];
-        if (fabs(w) < 1e-7) continue;
-
-        double u = (initH[0] * xb + initH[1] * yb + initH[2]) / w;
-        double v = (initH[3] * xb + initH[4] * yb + initH[5]) / w;
-
-        double dx = u - xa;
-        double dy = v - ya;
-        if (dx * dx + dy * dy <= threshSq) {
-            inlier_indices[num_inliers++] = j;
-        }
-    }
-
-    if (num_inliers < 6) {
-        free(inlier_indices);
-        return false;
-    }
-
-    // 1. Chuẩn hóa Hartley Normalization trên toàn bộ inliers
-    double cx_src = 0.0, cy_src = 0.0, cx_dst = 0.0, cy_dst = 0.0;
-    for (int i = 0; i < num_inliers; ++i) {
-        int idx = inlier_indices[i];
-        cx_src += (double)kptsB[matches[idx].trainIdx].x;
-        cy_src += (double)kptsB[matches[idx].trainIdx].y;
-        cx_dst += (double)kptsA[matches[idx].queryIdx].x;
-        cy_dst += (double)kptsA[matches[idx].queryIdx].y;
-    }
-    cx_src /= (double)num_inliers; cy_src /= (double)num_inliers;
-    cx_dst /= (double)num_inliers; cy_dst /= (double)num_inliers;
-
-    double dist_src = 0.0, dist_dst = 0.0;
-    for (int i = 0; i < num_inliers; ++i) {
-        int idx = inlier_indices[i];
-        double dx_s = (double)kptsB[matches[idx].trainIdx].x - cx_src;
-        double dy_s = (double)kptsB[matches[idx].trainIdx].y - cy_src;
-        dist_src += sqrt(dx_s * dx_s + dy_s * dy_s);
-
-        double dx_d = (double)kptsA[matches[idx].queryIdx].x - cx_dst;
-        double dy_d = (double)kptsA[matches[idx].queryIdx].y - cy_dst;
-        dist_dst += sqrt(dx_d * dx_d + dy_d * dy_d);
-    }
-    dist_src /= (double)num_inliers;
-    dist_dst /= (double)num_inliers;
-
-    if (dist_src < 1e-4 || dist_dst < 1e-4) {
-        free(inlier_indices);
-        return false;
-    }
-
-    double s_src = sqrt(2.0) / dist_src;
-    double s_dst = sqrt(2.0) / dist_dst;
-
-    // 2. Phân bố mật độ theo lưới 4x4 để cân bằng trọng số không gian (Spatial Cell Balancing)
-    int cell_counts[4][4] = {{0}};
-    double cell_w = (approx_wB > 10.0) ? (approx_wB / 4.0) : 250.0;
-    double cell_h = (approx_hB > 10.0) ? (approx_hB / 4.0) : 250.0;
-    for (int i = 0; i < num_inliers; ++i) {
-        int idx = inlier_indices[i];
-        double xb = (double)kptsB[matches[idx].trainIdx].x;
-        double yb = (double)kptsB[matches[idx].trainIdx].y;
-        int col = (int)(xb / cell_w);
-        int row = (int)(yb / cell_h);
-        if (col < 0) col = 0; if (col > 3) col = 3;
-        if (row < 0) row = 0; if (row > 3) row = 3;
-        cell_counts[row][col]++;
-    }
-
-    // Thiết lập hệ phương trình chuẩn tắc (Normal Equations): (A^T * W * A) * h_8 = A^T * W * b
-    double M_norm[8][8] = {{0}};
-    double b_norm[8] = {0};
-
-    for (int i = 0; i < num_inliers; ++i) {
-        int idx = inlier_indices[i];
-        double orig_xb = (double)kptsB[matches[idx].trainIdx].x;
-        double orig_yb = (double)kptsB[matches[idx].trainIdx].y;
-        int col = (int)(orig_xb / cell_w);
-        int row = (int)(orig_yb / cell_h);
-        if (col < 0) col = 0; if (col > 3) col = 3;
-        if (row < 0) row = 0; if (row > 3) row = 3;
-        int cell_cnt = cell_counts[row][col];
-        // Trọng số nghịch đảo căn bậc hai mật độ: ô càng đông thì mỗi điểm giảm trọng số, ô thưa thì giữ trọng số cao
-        double wt = (cell_cnt > 0) ? (1.0 / sqrt((double)cell_cnt)) : 1.0;
-
-        double x = (orig_xb - cx_src) * s_src;
-        double y = (orig_yb - cy_src) * s_src;
-        double u = ((double)kptsA[matches[idx].queryIdx].x - cx_dst) * s_dst;
-        double v = ((double)kptsA[matches[idx].queryIdx].y - cy_dst) * s_dst;
-
-        // Row 1: [x, y, 1, 0, 0, 0, -u*x, -u*y] * h = u
-        double r1[8] = { x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y };
-        double rhs1 = u;
-
-        // Row 2: [0, 0, 0, x, y, 1, -v*x, -v*y] * h = v
-        double r2[8] = { 0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y };
-        double rhs2 = v;
-
-        for (int r = 0; r < 8; ++r) {
-            for (int c = 0; c < 8; ++c) {
-                M_norm[r][c] += wt * (r1[r] * r1[c] + r2[r] * r2[c]);
-            }
-            b_norm[r] += wt * (r1[r] * rhs1 + r2[r] * rhs2);
-        }
-    }
-
-    // 3. Giải hệ phương trình 8x8
-    double sol[8] = {0};
-    bool solved8x8 = SolveLinear8x8(M_norm, b_norm, sol);
-
-    if (solved8x8) {
-        double H_norm[9];
-        for (int i = 0; i < 8; ++i) H_norm[i] = sol[i];
-        H_norm[8] = 1.0;
-
-        // 4. Khôi phục tỷ lệ (Denormalize)
-        double T[9];
-        T[0] = H_norm[0] * s_src;
-        T[1] = H_norm[1] * s_src;
-        T[2] = H_norm[0] * (-s_src * cx_src) + H_norm[1] * (-s_src * cy_src) + H_norm[2];
-
-        T[3] = H_norm[3] * s_src;
-        T[4] = H_norm[4] * s_src;
-        T[5] = H_norm[3] * (-s_src * cx_src) + H_norm[4] * (-s_src * cy_src) + H_norm[5];
-
-        T[6] = H_norm[6] * s_src;
-        T[7] = H_norm[7] * s_src;
-        T[8] = H_norm[6] * (-s_src * cx_src) + H_norm[7] * (-s_src * cy_src) + H_norm[8];
-
-        double inv_s_dst = 1.0 / s_dst;
-        outH[0] = inv_s_dst * T[0] + cx_dst * T[6];
-        outH[1] = inv_s_dst * T[1] + cx_dst * T[7];
-        outH[2] = inv_s_dst * T[2] + cx_dst * T[8];
-
-        outH[3] = inv_s_dst * T[3] + cy_dst * T[6];
-        outH[4] = inv_s_dst * T[4] + cy_dst * T[7];
-        outH[5] = inv_s_dst * T[5] + cy_dst * T[8];
-
-        outH[6] = T[6];
-        outH[7] = T[7];
-        outH[8] = T[8];
-
-        if (fabs(outH[8]) > 1e-10) {
-            double inv_h8 = 1.0 / outH[8];
-            for (int i = 0; i < 9; ++i) outH[i] *= inv_h8;
-        }
-
-        if (IsValidHomography(outH, approx_wB, approx_hB)) {
-            free(inlier_indices);
-            return true;
-        }
-    }
-
-    // NẾU 8-DOF BỊ SUY BIẾN / LOE MÉO NGOÀI VÙNG CHỒNG LẤN:
-    // Áp dụng mô hình Affine Homography 6-DOF (xA = a11*xB + a12*yB + tx, yA = a21*xB + a22*yB + ty)
-    // Mô hình này triệt tiêu hoàn toàn mẫu số w (w = 1.0 cố định), không bao giờ bị nổ góc phối cảnh ở biên
-    double sum_xx = 0, sum_yy = 0, sum_xy = 0, sum_x = 0, sum_y = 0;
-    double sum_xu = 0, sum_yu = 0, sum_u = 0;
-    double sum_xv = 0, sum_yv = 0, sum_v = 0;
-    double N = 0.0;
-
-    for (int i = 0; i < num_inliers; ++i) {
-        int idx = inlier_indices[i];
-        double xb = (double)kptsB[matches[idx].trainIdx].x;
-        double yb = (double)kptsB[matches[idx].trainIdx].y;
-        double xa = (double)kptsA[matches[idx].queryIdx].x;
-        double ya = (double)kptsA[matches[idx].queryIdx].y;
-
-        int col = (int)(xb / cell_w);
-        int row = (int)(yb / cell_h);
-        if (col < 0) col = 0; if (col > 3) col = 3;
-        if (row < 0) row = 0; if (row > 3) row = 3;
-        int cell_cnt = cell_counts[row][col];
-        double wt = (cell_cnt > 0) ? (1.0 / sqrt((double)cell_cnt)) : 1.0;
-
-        sum_xx += wt * xb * xb; sum_yy += wt * yb * yb; sum_xy += wt * xb * yb;
-        sum_x  += wt * xb;      sum_y  += wt * yb;
-        sum_xu += wt * xb * xa; sum_yu += wt * yb * xa; sum_u  += wt * xa;
-        sum_xv += wt * xb * ya; sum_yv += wt * yb * ya; sum_v  += wt * ya;
-        N      += wt;
-    }
-    free(inlier_indices);
-
-    double C[3][3] = {
-        { sum_xx, sum_xy, sum_x },
-        { sum_xy, sum_yy, sum_y },
-        { sum_x,  sum_y,  N }
-    };
-    double detC = C[0][0]*(C[1][1]*C[2][2] - C[1][2]*C[2][1])
-                - C[0][1]*(C[1][0]*C[2][2] - C[1][2]*C[2][0])
-                + C[0][2]*(C[1][0]*C[2][1] - C[1][1]*C[2][0]);
-
-    if (fabs(detC) > 1e-7) {
-        double invDet = 1.0 / detC;
-        double a11 = ((C[1][1]*C[2][2] - C[1][2]*C[2][1])*sum_xu + (C[0][2]*C[2][1] - C[0][1]*C[2][2])*sum_yu + (C[0][1]*C[1][2] - C[0][2]*C[1][1])*sum_u) * invDet;
-        double a12 = ((C[1][2]*C[2][0] - C[1][0]*C[2][2])*sum_xu + (C[0][0]*C[2][2] - C[0][2]*C[2][0])*sum_yu + (C[0][2]*C[1][0] - C[0][0]*C[1][2])*sum_u) * invDet;
-        double tx  = ((C[1][0]*C[2][1] - C[1][1]*C[2][0])*sum_xu + (C[0][1]*C[2][0] - C[0][0]*C[2][1])*sum_yu + (C[0][0]*C[1][1] - C[0][1]*C[1][0])*sum_u) * invDet;
-
-        double a21 = ((C[1][1]*C[2][2] - C[1][2]*C[2][1])*sum_xv + (C[0][2]*C[2][1] - C[0][1]*C[2][2])*sum_yv + (C[0][1]*C[1][2] - C[0][2]*C[1][1])*sum_v) * invDet;
-        double a22 = ((C[1][2]*C[2][0] - C[1][0]*C[2][2])*sum_xv + (C[0][0]*C[2][2] - C[0][2]*C[2][0])*sum_yv + (C[0][2]*C[1][0] - C[0][0]*C[1][2])*sum_v) * invDet;
-        double ty  = ((C[1][0]*C[2][1] - C[1][1]*C[2][0])*sum_xv + (C[0][1]*C[2][0] - C[0][0]*C[2][1])*sum_yv + (C[0][0]*C[1][1] - C[0][1]*C[1][0])*sum_v) * invDet;
-
-        outH[0] = a11; outH[1] = a12; outH[2] = tx;
-        outH[3] = a21; outH[4] = a22; outH[5] = ty;
-        outH[6] = 0.0; outH[7] = 0.0; outH[8] = 1.0;
-
-        return IsValidHomography(outH, approx_wB, approx_hB);
-    }
-
-    return false;
-}
-
-// RMSE sai số chiếu (px) trên các match có sai số <= sqrt(threshSq). Trả về số inlier qua out_count.
-static double HomographyInlierRMSE(const Keypoint* kptsA, const Keypoint* kptsB,
-                                   const Match* matches, int num_matches,
-                                   const double H[9], double threshSq, int* out_count) {
-    double sum = 0.0;
-    int cnt = 0;
-    for (int j = 0; j < num_matches; ++j) {
-        double xb = (double)kptsB[matches[j].trainIdx].x;
-        double yb = (double)kptsB[matches[j].trainIdx].y;
-        double w = H[6] * xb + H[7] * yb + H[8];
-        if (fabs(w) < 1e-7) continue;
-        double dx = (H[0] * xb + H[1] * yb + H[2]) / w - (double)kptsA[matches[j].queryIdx].x;
-        double dy = (H[3] * xb + H[4] * yb + H[5]) / w - (double)kptsA[matches[j].queryIdx].y;
-        double d2 = dx * dx + dy * dy;
-        if (d2 <= threshSq) { sum += d2; cnt++; }
-    }
-    if (out_count) *out_count = cnt;
-    return cnt > 0 ? sqrt(sum / (double)cnt) : 1e9;
-}
-
-static void Mul3x3(const double A[9], const double B[9], double C[9]) {
-    for (int r = 0; r < 3; ++r)
-        for (int c = 0; c < 3; ++c)
-            C[r * 3 + c] = A[r * 3 + 0] * B[0 * 3 + c] + A[r * 3 + 1] * B[1 * 3 + c] + A[r * 3 + 2] * B[2 * 3 + c];
-}
-
-// Tinh chỉnh phi tuyến H bằng Levenberg-Marquardt + trọng số Huber (IRLS), tối thiểu hóa
-// SAI SỐ CHIẾU HÌNH HỌC (reprojection error, px) thay vì sai số đại số của DLT.
-// Tọa độ được chuẩn hóa (dịch về tâm inlier, chia 1000) để hệ 8x8 điều kiện tốt.
-// H: vào = ước lượng ban đầu, ra = kết quả (chỉ ghi nếu thành công & hợp lệ).
-static bool PolishHomographyLM(const Keypoint* kptsA, const Keypoint* kptsB,
-                               const Match* matches, int num_matches,
-                               double H[9], double gatePx, double huberPx,
-                               double ridgeMult,
-                               double approx_wB, double approx_hB) {
-    const double S = 1000.0;
-    int* idx = (int*)malloc((size_t)num_matches * sizeof(int));
-    if (!idx) return false;
-    int n = 0;
-    double gateSq = gatePx * gatePx;
-    double cx = 0.0, cy = 0.0;
-    for (int j = 0; j < num_matches; ++j) {
-        double xb = (double)kptsB[matches[j].trainIdx].x;
-        double yb = (double)kptsB[matches[j].trainIdx].y;
-        double w = H[6] * xb + H[7] * yb + H[8];
-        if (fabs(w) < 1e-7) continue;
-        double dx = (H[0] * xb + H[1] * yb + H[2]) / w - (double)kptsA[matches[j].queryIdx].x;
-        double dy = (H[3] * xb + H[4] * yb + H[5]) / w - (double)kptsA[matches[j].queryIdx].y;
-        if (dx * dx + dy * dy <= gateSq) { idx[n++] = j; cx += xb; cy += yb; }
-    }
-    if (n < 12) { free(idx); return false; }
-    cx /= n; cy /= n;
-
-    double* P = (double*)malloc((size_t)n * 4 * sizeof(double));
-    if (!P) { free(idx); return false; }
-    for (int i = 0; i < n; ++i) {
-        const Match* m = &matches[idx[i]];
-        P[i * 4 + 0] = ((double)kptsB[m->trainIdx].x - cx) / S;
-        P[i * 4 + 1] = ((double)kptsB[m->trainIdx].y - cy) / S;
-        P[i * 4 + 2] = ((double)kptsA[m->queryIdx].x - cx) / S;
-        P[i * 4 + 3] = ((double)kptsA[m->queryIdx].y - cy) / S;
-    }
-    free(idx);
-
-    double T[9]    = { 1.0 / S, 0, -cx / S, 0, 1.0 / S, -cy / S, 0, 0, 1 };
-    double Tinv[9] = { S, 0, cx, 0, S, cy, 0, 0, 1 };
-    double tmp[9], Hn[9];
-    Mul3x3(T, H, tmp);
-    Mul3x3(tmp, Tinv, Hn);
-    if (fabs(Hn[8]) < 1e-12) { free(P); return false; }
-    for (int i = 0; i < 9; ++i) Hn[i] /= Hn[8];
-
-    const double c = huberPx / S;
-    double lambda = 1e-3;
-    // Ridge prior kéo h6,h7 (độ nghiêng phối cảnh) về 0: tránh nổ phối cảnh khi inlier chỉ nằm trong dải chồng lấn hẹp
-    const double ridge = ridgeMult * (double)n * c * c;
-
-    #define LM_COST(HH, OUT) do { \
-        double _s = 0.0; \
-        for (int i = 0; i < n; ++i) { \
-            double x = P[i*4], y = P[i*4+1]; \
-            double w = (HH)[6]*x + (HH)[7]*y + 1.0; \
-            if (fabs(w) < 1e-9) { _s += 1e6; continue; } \
-            double rx = ((HH)[0]*x + (HH)[1]*y + (HH)[2]) / w - P[i*4+2]; \
-            double ry = ((HH)[3]*x + (HH)[4]*y + (HH)[5]) / w - P[i*4+3]; \
-            double r = sqrt(rx*rx + ry*ry); \
-            _s += (r <= c) ? r*r : (2.0*c*r - c*c); \
-        } \
-        _s += ridge * ((HH)[6]*(HH)[6] + (HH)[7]*(HH)[7]); \
-        (OUT) = _s; } while (0)
-
-    double cost;
-    LM_COST(Hn, cost);
-
-    for (int it = 0; it < 30; ++it) {
-        double A[8][8] = {{0}};
-        double g[8] = {0};
-        for (int i = 0; i < n; ++i) {
-            double x = P[i*4], y = P[i*4+1];
-            double w = Hn[6]*x + Hn[7]*y + 1.0;
-            if (fabs(w) < 1e-9) continue;
-            double u = (Hn[0]*x + Hn[1]*y + Hn[2]) / w;
-            double v = (Hn[3]*x + Hn[4]*y + Hn[5]) / w;
-            double rx = u - P[i*4+2], ry = v - P[i*4+3];
-            double r = sqrt(rx*rx + ry*ry);
-            double wt = (r <= c) ? 1.0 : c / r;
-            double iw = 1.0 / w;
-            double J1[8] = { x*iw, y*iw, iw, 0, 0, 0, -u*x*iw, -u*y*iw };
-            double J2[8] = { 0, 0, 0, x*iw, y*iw, iw, -v*x*iw, -v*y*iw };
-            for (int a = 0; a < 8; ++a) {
-                g[a] += wt * (J1[a] * rx + J2[a] * ry);
-                for (int b = 0; b < 8; ++b)
-                    A[a][b] += wt * (J1[a] * J1[b] + J2[a] * J2[b]);
-            }
-        }
-        g[6] += ridge * Hn[6]; g[7] += ridge * Hn[7];
-        A[6][6] += ridge; A[7][7] += ridge;
-        bool improved = false;
-        for (int tries = 0; tries < 10 && !improved; ++tries) {
-            double Ad[8][8], rhs[8], delta[8] = {0};
-            for (int a = 0; a < 8; ++a) {
-                for (int b = 0; b < 8; ++b) Ad[a][b] = A[a][b];
-                Ad[a][a] += lambda * (A[a][a] + 1e-9);
-                rhs[a] = -g[a];
-            }
-            if (!SolveLinear8x8(Ad, rhs, delta)) { lambda *= 10.0; continue; }
-            double Hc[9];
-            for (int k = 0; k < 8; ++k) Hc[k] = Hn[k] + delta[k];
-            Hc[8] = 1.0;
-            double newCost;
-            LM_COST(Hc, newCost);
-            if (newCost < cost) {
-                double dn = 0.0;
-                for (int k = 0; k < 8; ++k) dn += delta[k] * delta[k];
-                memcpy(Hn, Hc, sizeof(Hn));
-                bool converged = (cost - newCost) < 1e-12 * (cost + 1e-30) || dn < 1e-20;
-                cost = newCost;
-                lambda *= 0.3;
-                improved = true;
-                if (converged) it = 1000;
-            } else {
-                lambda *= 10.0;
-            }
-        }
-        if (!improved) break;
-    }
-    #undef LM_COST
-    free(P);
-
-    double outH[9];
-    Mul3x3(Tinv, Hn, tmp);
-    Mul3x3(tmp, T, outH);
-    if (fabs(outH[8]) < 1e-12) return false;
-    for (int i = 0; i < 9; ++i) outH[i] /= outH[8];
-    if (!IsValidHomography(outH, approx_wB, approx_hB)) return false;
-    memcpy(H, outH, sizeof(outH));
-    return true;
-}
-
-typedef struct {
-    int idx[4];
-} QuadIndices;
-
 // ============================================================================
 // STAGE 1: CÁC FUNCTION RIÊNG BIỆT CHO TIỀN XỬ LÝ (PREPROCESS)
 // ============================================================================
@@ -1608,31 +928,311 @@ int v0_match_features(unsigned char* descA, int numA, unsigned char* descB, int 
 }
 
 // ============================================================================
-// STAGE 5: CÁC FUNCTION RIÊNG BIỆT CHO RANSAC HOMOGRAPHY
+// STAGE 5: RANSAC / PROSAC ƯỚC LƯỢNG MA TRẬN HOMOGRAPHY
 // ============================================================================
 
-// Function riêng 5.1: Sinh trước danh sách 1000 hypotheses gồm 4 chỉ số cặp match ngẫu nhiên
-void v0_stage5_generate_hypotheses(QuadIndices* hypotheses, int num_matches, int iters, uint32_t seed) {
-    uint32_t rng = seed;
-    for (int iter = 0; iter < iters; ++iter) {
-        int picked = 0;
-        while (picked < 4) {
-            int cand = (int)(RandLCG(&rng) % (uint32_t)num_matches);
-            bool dup = false;
-            for (int k = 0; k < picked; ++k) {
-                if (hypotheses[iter].idx[k] == cand) {
-                    dup = true;
-                    break;
+// --- 5.1 ĐẠI SỐ TUYẾN TÍNH & HÌNH HỌC CƠ BẢN ---
+
+// Bộ sinh số giả ngẫu nhiên tuyến tính LCG (Linear Congruential Generator)
+// Đảm bảo cùng seed cho ra đúng chuỗi chỉ số ngẫu nhiên trên mọi môi trường
+static inline uint32_t RandLCG(uint32_t* state) {
+    *state = (*state * 1664525u + 1013904223u);
+    return *state;
+}
+
+// Kiểm tra 3 điểm thẳng hàng bằng định thức (diện tích tam giác x 2)
+static inline bool AreCollinear(double x1, double y1, double x2, double y2, double x3, double y3) {
+    double cross = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1);
+    return fabs(cross) < 1e-4;
+}
+
+// Kiểm tra trong 4 điểm có bất kỳ 3 điểm nào thẳng hàng hay không (điều kiện suy biến)
+static bool CheckDegenerate(const double pts[4][2]) {
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            for (int k = j + 1; k < 4; ++k) {
+                if (AreCollinear(pts[i][0], pts[i][1],
+                                 pts[j][0], pts[j][1],
+                                 pts[k][0], pts[k][1])) {
+                    return true;
                 }
             }
-            if (!dup) {
-                hypotheses[iter].idx[picked++] = cand;
+        }
+    }
+    return false;
+}
+
+// Khử Gauss giải hệ phương trình tuyến tính A * x = b kích thước 8x8 kèm Partial Pivoting
+static bool SolveLinear8x8(double A[8][8], double b[8], double x[8]) {
+    const int N = 8;
+    for (int col = 0; col < N; ++col) {
+        int maxRow = col;
+        double maxVal = fabs(A[col][col]);
+        for (int row = col + 1; row < N; ++row) {
+            double v = fabs(A[row][col]);
+            if (v > maxVal) {
+                maxVal = v;
+                maxRow = row;
             }
+        }
+        if (maxVal < 1e-12) return false; // Ma trận suy biến
+
+        if (maxRow != col) {
+            for (int k = col; k < N; ++k) {
+                double tmp = A[col][k];
+                A[col][k] = A[maxRow][k];
+                A[maxRow][k] = tmp;
+            }
+            double tmpB = b[col];
+            b[col] = b[maxRow];
+            b[maxRow] = tmpB;
+        }
+
+        for (int row = col + 1; row < N; ++row) {
+            double factor = A[row][col] / A[col][col];
+            for (int k = col; k < N; ++k) {
+                A[row][k] -= factor * A[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+
+    for (int row = N - 1; row >= 0; --row) {
+        double sum = b[row];
+        for (int k = row + 1; k < N; ++k) {
+            sum -= A[row][k] * x[k];
+        }
+        if (fabs(A[row][row]) < 1e-12) return false;
+        x[row] = sum / A[row][row];
+    }
+    return true;
+}
+
+// Nhân 2 ma trận 3x3: C = A * B
+static void Mul3x3(const double A[9], const double B[9], double C[9]) {
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            C[r * 3 + c] = A[r * 3 + 0] * B[0 * 3 + c] +
+                           A[r * 3 + 1] * B[1 * 3 + c] +
+                           A[r * 3 + 2] * B[2 * 3 + c];
         }
     }
 }
 
-// Function riêng 5.2: Chiếu điểm từ ảnh B sang ảnh A (pA ~ H * pB) và đếm số Inliers
+// --- 5.2 ƯỚC LƯỢNG HOMOGRAPHY CƠ BẢN (DLT 4 ĐIỂM & AFFINE 3 ĐIỂM) ---
+
+// Giải DLT (Direct Linear Transform) tìm ma trận Homography 3x3 từ 4 cặp điểm (src -> dst)
+// Áp dụng chuẩn hóa tọa độ Hartley (Hartley Normalization) để triệt tiêu số điều kiện xấu và sai số số học
+static bool SolveDLT4Points(const double src[4][2], const double dst[4][2], double H[9]) {
+    if (CheckDegenerate(src) || CheckDegenerate(dst)) {
+        return false;
+    }
+
+    // 1. Hartley Normalization (tâm về gốc 0, khoảng cách trung bình đến gốc = sqrt(2))
+    double cx_src = 0.0, cy_src = 0.0;
+    double cx_dst = 0.0, cy_dst = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        cx_src += src[i][0]; cy_src += src[i][1];
+        cx_dst += dst[i][0]; cy_dst += dst[i][1];
+    }
+    cx_src *= 0.25; cy_src *= 0.25;
+    cx_dst *= 0.25; cy_dst *= 0.25;
+
+    double dist_src = 0.0, dist_dst = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        double dx_s = src[i][0] - cx_src;
+        double dy_s = src[i][1] - cy_src;
+        dist_src += sqrt(dx_s * dx_s + dy_s * dy_s);
+
+        double dx_d = dst[i][0] - cx_dst;
+        double dy_d = dst[i][1] - cy_dst;
+        dist_dst += sqrt(dx_d * dx_d + dy_d * dy_d);
+    }
+    dist_src *= 0.25; dist_dst *= 0.25;
+
+    if (dist_src < 1e-4 || dist_dst < 1e-4) return false;
+
+    double s_src = sqrt(2.0) / dist_src;
+    double s_dst = sqrt(2.0) / dist_dst;
+
+    double n_src[4][2], n_dst[4][2];
+    for (int i = 0; i < 4; ++i) {
+        n_src[i][0] = (src[i][0] - cx_src) * s_src;
+        n_src[i][1] = (src[i][1] - cy_src) * s_src;
+        n_dst[i][0] = (dst[i][0] - cx_dst) * s_dst;
+        n_dst[i][1] = (dst[i][1] - cy_dst) * s_dst;
+    }
+
+    double A[8][8] = {{0}};
+    double b[8] = {0};
+    double sol[8] = {0};
+
+    for (int i = 0; i < 4; ++i) {
+        double x = n_src[i][0], y = n_src[i][1];
+        double u = n_dst[i][0], v = n_dst[i][1];
+
+        A[2 * i][0] = x;
+        A[2 * i][1] = y;
+        A[2 * i][2] = 1.0;
+        A[2 * i][6] = -u * x;
+        A[2 * i][7] = -u * y;
+        b[2 * i]    = u;
+
+        A[2 * i + 1][3] = x;
+        A[2 * i + 1][4] = y;
+        A[2 * i + 1][5] = 1.0;
+        A[2 * i + 1][6] = -v * x;
+        A[2 * i + 1][7] = -v * y;
+        b[2 * i + 1]    = v;
+    }
+
+    if (!SolveLinear8x8(A, b, sol)) {
+        return false;
+    }
+
+    double H_norm[9];
+    for (int i = 0; i < 8; ++i) H_norm[i] = sol[i];
+    H_norm[8] = 1.0;
+
+    // Denormalize: H = T_dst^-1 * H_norm * T_src
+    double M[9];
+    M[0] = H_norm[0] * s_src;
+    M[1] = H_norm[1] * s_src;
+    M[2] = H_norm[0] * (-s_src * cx_src) + H_norm[1] * (-s_src * cy_src) + H_norm[2];
+
+    M[3] = H_norm[3] * s_src;
+    M[4] = H_norm[4] * s_src;
+    M[5] = H_norm[3] * (-s_src * cx_src) + H_norm[4] * (-s_src * cy_src) + H_norm[5];
+
+    M[6] = H_norm[6] * s_src;
+    M[7] = H_norm[7] * s_src;
+    M[8] = H_norm[6] * (-s_src * cx_src) + H_norm[7] * (-s_src * cy_src) + H_norm[8];
+
+    double inv_s_dst = 1.0 / s_dst;
+    H[0] = inv_s_dst * M[0] + cx_dst * M[6];
+    H[1] = inv_s_dst * M[1] + cx_dst * M[7];
+    H[2] = inv_s_dst * M[2] + cx_dst * M[8];
+
+    H[3] = inv_s_dst * M[3] + cy_dst * M[6];
+    H[4] = inv_s_dst * M[4] + cy_dst * M[7];
+    H[5] = inv_s_dst * M[5] + cy_dst * M[8];
+
+    H[6] = M[6];
+    H[7] = M[7];
+    H[8] = M[8];
+
+    if (fabs(H[8]) > 1e-10) {
+        double inv_h8 = 1.0 / H[8];
+        for (int i = 0; i < 9; ++i) H[i] *= inv_h8;
+    }
+    return true;
+}
+
+// Giải ma trận Affine 6-DOF từ 3 cặp điểm không thẳng hàng (triệt tiêu suy biến projective)
+static bool SolveAffine3Points(const double src[3][2], const double dst[3][2], double H[9]) {
+    double x1 = src[0][0], y1 = src[0][1];
+    double x2 = src[1][0], y2 = src[1][1];
+    double x3 = src[2][0], y3 = src[2][1];
+
+    double u1 = dst[0][0], v1 = dst[0][1];
+    double u2 = dst[1][0], v2 = dst[1][1];
+    double u3 = dst[2][0], v3 = dst[2][1];
+
+    double det = (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3);
+    if (fabs(det) < 1.0) return false;
+    double invDet = 1.0 / det;
+
+    double dx1 = x1 - x3, dy1 = y1 - y3;
+    double dx2 = x2 - x3, dy2 = y2 - y3;
+    double du1 = u1 - u3, du2 = u2 - u3;
+    double dv1 = v1 - v3, dv2 = v2 - v3;
+
+    double a11 = (du1 * dy2 - du2 * dy1) * invDet;
+    double a12 = (dx1 * du2 - dx2 * du1) * invDet;
+    double tx  = u3 - a11 * x3 - a12 * y3;
+
+    double a21 = (dv1 * dy2 - dv2 * dy1) * invDet;
+    double a22 = (dx1 * dv2 - dx2 * dv1) * invDet;
+    double ty  = v3 - a21 * x3 - a22 * y3;
+
+    H[0] = a11; H[1] = a12; H[2] = tx;
+    H[3] = a21; H[4] = a22; H[5] = ty;
+    H[6] = 0.0; H[7] = 0.0; H[8] = 1.0;
+    return true;
+}
+
+// --- 5.3 KIỂM TRA TÍNH TOÀN VẸN HÌNH HỌC (GEOMETRIC VALIDATION) ---
+
+// Kiểm tra tính hợp lệ về mặt hình học của ma trận Homography:
+// Bảo đảm không bị lật ngược, không biến dạng méo mó quá mức, và bảo toàn góc nhìn panorama
+static int CheckHomographyValid(const double H[9], double wB, double hB) {
+    for (int i = 0; i < 9; ++i) {
+        if (!isfinite(H[i])) return 1;
+    }
+
+    // 1. Không bị lật gương hoặc đảo chiều
+    if (H[0] <= 0.20 || H[4] <= 0.20) return 2;
+
+    // 2. Camera scale check (cho phép zoom nhẹ hoặc perspective keystoning)
+    double sx = sqrt(H[0] * H[0] + H[3] * H[3]);
+    double sy = sqrt(H[1] * H[1] + H[4] * H[4]);
+    if (sx < 0.60 || sx > 1.60 || sy < 0.60 || sy > 1.60) return 3;
+    if (fabs(sx - sy) > 0.40) return 4;
+
+    // 3. Giới hạn độ méo xoay (Shear): góc lệch trục không quá 12 độ
+    double dot_axes = (H[0] * H[1] + H[3] * H[4]) / (sx * sy);
+    if (fabs(dot_axes) > 0.22) return 5;
+    if (fabs(H[1]) > 0.28 || fabs(H[3]) > 0.28) return 5;
+
+    // 4. Định thức affine
+    double det_aff = H[0] * H[4] - H[1] * H[3];
+    if (det_aff < 0.25 || det_aff > 2.50) return 6;
+
+    // 5. Kiểm tra 4 góc ảnh B khi chiếu sang ảnh A
+    double corners[4][2] = {
+        { 0.0, 0.0 }, { wB, 0.0 }, { wB, hB }, { 0.0, hB }
+    };
+    double proj[4][2];
+
+    for (int i = 0; i < 4; ++i) {
+        double w = H[6] * corners[i][0] + H[7] * corners[i][1] + H[8];
+        if (w < 0.20 || w > 4.0) return 7;
+        proj[i][0] = (H[0] * corners[i][0] + H[1] * corners[i][1] + H[2]) / w;
+        proj[i][1] = (H[3] * corners[i][0] + H[4] * corners[i][1] + H[5]) / w;
+    }
+
+    // 6. Kiểm tra tính lồi và bảo toàn hướng quay (cross product > 0)
+    for (int i = 0; i < 4; ++i) {
+        int next = (i + 1) % 4;
+        int next2 = (i + 2) % 4;
+        double dx1 = proj[next][0] - proj[i][0];
+        double dy1 = proj[next][1] - proj[i][1];
+        double dx2 = proj[next2][0] - proj[next][0];
+        double dy2 = proj[next2][1] - proj[next][1];
+        double cross = dx1 * dy2 - dy1 * dx2;
+        if (cross <= 0.0) return 8;
+    }
+
+    // 7. Diện tích tứ giác chiếu không bị co rúm hoặc nổ diện tích
+    double area = 0.5 * (
+        (proj[0][0]*proj[1][1] - proj[1][0]*proj[0][1]) +
+        (proj[1][0]*proj[2][1] - proj[2][0]*proj[1][1]) +
+        (proj[2][0]*proj[3][1] - proj[3][0]*proj[2][1]) +
+        (proj[3][0]*proj[0][1] - proj[0][0]*proj[3][1])
+    );
+    double orig_area = wB * hB;
+    if (area < 0.20 * orig_area || area > 4.00 * orig_area) return 9;
+
+    return 0; // Hợp lệ hoàn toàn
+}
+
+static bool IsValidHomography(const double H[9], double wB, double hB) {
+    return CheckHomographyValid(H, wB, hB) == 0;
+}
+
+// --- 5.4 ĐÁNH GIÁ CHẤT LƯỢNG & ĐỘ PHỦ KHÔNG GIAN (SPATIAL GRID SCORING) ---
+
+// Chiếu điểm từ ảnh B sang ảnh A (pA ~ H * pB) và đếm số Inliers
 int v0_stage5_count_inliers(const Keypoint* kptsA, const Keypoint* kptsB, 
                            const Match* matches, int num_matches, 
                            const double H[9], double threshSq) {
@@ -1652,38 +1252,44 @@ int v0_stage5_count_inliers(const Keypoint* kptsA, const Keypoint* kptsB,
 
         double dx = u - xa;
         double dy = v - ya;
-        double distSq = dx * dx + dy * dy;
-
-#if USE_LEGACY_PENALTY
-        if (distSq <= threshSq) {
+        if (dx * dx + dy * dy <= threshSq) {
             curInliers++;
         }
-#else
-        // BƯỚC 3: Nếu là điểm PROTECTED, nới lỏng ngưỡng sai số chiếu lại (PROSAC_THRESH_PROTECTED)
-        double curThreshSq = threshSq;
-        int is_prot = 0;
-        if (s_protA && m->queryIdx < s_protA_count && s_protA[m->queryIdx]) is_prot = 1;
-        if (s_protB && m->trainIdx < s_protB_count && s_protB[m->trainIdx]) is_prot = 1;
-        if (is_prot) {
-            curThreshSq = (double)PROSAC_THRESH_PROTECTED * (double)PROSAC_THRESH_PROTECTED;
-        }
-
-        if (distSq <= curThreshSq) {
-            curInliers++;
-        }
-#endif
     }
     return curInliers;
 }
 
-// Function riêng 5.2b: Chấm điểm bao phủ không gian (Spatial Grid Coverage Scoring)
+// Tính RMSE sai số chiếu lại (pixel) trên toàn bộ inliers
+static double HomographyInlierRMSE(const Keypoint* kptsA, const Keypoint* kptsB,
+                                   const Match* matches, int num_matches,
+                                   const double H[9], double threshSq, int* out_count) {
+    double sum = 0.0;
+    int cnt = 0;
+    for (int j = 0; j < num_matches; ++j) {
+        double xb = (double)kptsB[matches[j].trainIdx].x;
+        double yb = (double)kptsB[matches[j].trainIdx].y;
+        double w = H[6] * xb + H[7] * yb + H[8];
+        if (fabs(w) < 1e-7) continue;
+        double dx = (H[0] * xb + H[1] * yb + H[2]) / w - (double)kptsA[matches[j].queryIdx].x;
+        double dy = (H[3] * xb + H[4] * yb + H[5]) / w - (double)kptsA[matches[j].queryIdx].y;
+        double d2 = dx * dx + dy * dy;
+        if (d2 <= threshSq) {
+            sum += d2;
+            cnt++;
+        }
+    }
+    if (out_count) *out_count = cnt;
+    return (cnt > 0) ? sqrt(sum / (double)cnt) : 1e9;
+}
+
+// Chấm điểm bao phủ không gian (Spatial Grid Coverage Scoring):
 // Chia ảnh B thành lưới 4x4 ô. Giả thuyết tốt là giả thuyết có inlier trải đều qua nhiều ô lưới,
 // thay vì tất cả inlier bị dồn cục vào 1-2 ô nhỏ.
 static double v0_stage5_score_spatial_coverage(const Keypoint* kptsA, const Keypoint* kptsB, 
-                                               const Match* matches, int num_matches, 
-                                               const double H[9], double threshSq,
-                                               double approx_wB, double approx_hB,
-                                               int* out_inliers) {
+                                                const Match* matches, int num_matches, 
+                                                const double H[9], double threshSq,
+                                                double approx_wB, double approx_hB,
+                                                int* out_inliers) {
     int cell_counts[4][4] = {{0}};
     int total_inliers = 0;
     double cell_w = (approx_wB > 10.0) ? (approx_wB / 4.0) : 250.0;
@@ -1732,9 +1338,362 @@ static double v0_stage5_score_spatial_coverage(const Keypoint* kptsA, const Keyp
     return (double)capped_inliers + (double)occupied_cells * 4.0;
 }
 
-// Forward declaration
-void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Match* matches, int num_matches, float* out_H, int max_iters);
+// --- 5.5 TINH CHỈNH TOÀN CỤC (LEAST SQUARES & LM POLISH) ---
 
+// Ước lượng lại ma trận Homography dựa trên TOÀN BỘ tập Inliers bằng Overdetermined DLT (Bình phương tối thiểu Least Squares)
+// Kèm theo trọng số nghịch đảo mật độ lưới không gian (Spatial Cell Balancing) và fallback Affine 6-DOF
+static bool RefineHomographyAllInliers(const Keypoint* kptsA, const Keypoint* kptsB, 
+                                       const Match* matches, int num_matches, 
+                                       const double initH[9], double threshSq, 
+                                       double approx_wB, double approx_hB, double outH[9]) {
+    if (num_matches < 4) return false;
+
+    int* inlier_indices = (int*)malloc((size_t)num_matches * sizeof(int));
+    if (!inlier_indices) return false;
+    int num_inliers = 0;
+
+    for (int j = 0; j < num_matches; ++j) {
+        const Match* m = &matches[j];
+        double xb = (double)kptsB[m->trainIdx].x;
+        double yb = (double)kptsB[m->trainIdx].y;
+        double xa = (double)kptsA[m->queryIdx].x;
+        double ya = (double)kptsA[m->queryIdx].y;
+
+        double w = initH[6] * xb + initH[7] * yb + initH[8];
+        if (fabs(w) < 1e-7) continue;
+
+        double u = (initH[0] * xb + initH[1] * yb + initH[2]) / w;
+        double v = (initH[3] * xb + initH[4] * yb + initH[5]) / w;
+
+        double dx = u - xa;
+        double dy = v - ya;
+        if (dx * dx + dy * dy <= threshSq) {
+            inlier_indices[num_inliers++] = j;
+        }
+    }
+
+    if (num_inliers < 6) {
+        free(inlier_indices);
+        return false;
+    }
+
+    // 1. Chuẩn hóa Hartley Normalization trên toàn bộ inliers
+    double cx_src = 0.0, cy_src = 0.0, cx_dst = 0.0, cy_dst = 0.0;
+    for (int i = 0; i < num_inliers; ++i) {
+        int idx = inlier_indices[i];
+        cx_src += (double)kptsB[matches[idx].trainIdx].x;
+        cy_src += (double)kptsB[matches[idx].trainIdx].y;
+        cx_dst += (double)kptsA[matches[idx].queryIdx].x;
+        cy_dst += (double)kptsA[matches[idx].queryIdx].y;
+    }
+    cx_src /= (double)num_inliers; cy_src /= (double)num_inliers;
+    cx_dst /= (double)num_inliers; cy_dst /= (double)num_inliers;
+
+    double dist_src = 0.0, dist_dst = 0.0;
+    for (int i = 0; i < num_inliers; ++i) {
+        int idx = inlier_indices[i];
+        double dx_s = (double)kptsB[matches[idx].trainIdx].x - cx_src;
+        double dy_s = (double)kptsB[matches[idx].trainIdx].y - cy_src;
+        dist_src += sqrt(dx_s * dx_s + dy_s * dy_s);
+
+        double dx_d = (double)kptsA[matches[idx].queryIdx].x - cx_dst;
+        double dy_d = (double)kptsA[matches[idx].queryIdx].y - cy_dst;
+        dist_dst += sqrt(dx_d * dx_d + dy_d * dy_d);
+    }
+    dist_src /= (double)num_inliers; dist_dst /= (double)num_inliers;
+
+    if (dist_src < 1e-4 || dist_dst < 1e-4) {
+        free(inlier_indices);
+        return false;
+    }
+
+    double s_src = sqrt(2.0) / dist_src;
+    double s_dst = sqrt(2.0) / dist_dst;
+
+    // 2. Phân bố mật độ theo lưới 4x4 để cân bằng trọng số không gian
+    int cell_counts[4][4] = {{0}};
+    double cell_w = (approx_wB > 10.0) ? (approx_wB / 4.0) : 250.0;
+    double cell_h = (approx_hB > 10.0) ? (approx_hB / 4.0) : 250.0;
+    for (int i = 0; i < num_inliers; ++i) {
+        int idx = inlier_indices[i];
+        double xb = (double)kptsB[matches[idx].trainIdx].x;
+        double yb = (double)kptsB[matches[idx].trainIdx].y;
+        int col = (int)(xb / cell_w);
+        int row = (int)(yb / cell_h);
+        if (col < 0) col = 0; if (col > 3) col = 3;
+        if (row < 0) row = 0; if (row > 3) row = 3;
+        cell_counts[row][col]++;
+    }
+
+    // Thiết lập hệ phương trình chuẩn tắc: (A^T * W * A) * h_8 = A^T * W * b
+    double M_norm[8][8] = {{0}};
+    double b_norm[8] = {0};
+
+    for (int i = 0; i < num_inliers; ++i) {
+        int idx = inlier_indices[i];
+        double orig_xb = (double)kptsB[matches[idx].trainIdx].x;
+        double orig_yb = (double)kptsB[matches[idx].trainIdx].y;
+        int col = (int)(orig_xb / cell_w);
+        int row = (int)(orig_yb / cell_h);
+        if (col < 0) col = 0; if (col > 3) col = 3;
+        if (row < 0) row = 0; if (row > 3) row = 3;
+        int cell_cnt = cell_counts[row][col];
+        double wt = (cell_cnt > 0) ? (1.0 / sqrt((double)cell_cnt)) : 1.0;
+
+        double x = (orig_xb - cx_src) * s_src;
+        double y = (orig_yb - cy_src) * s_src;
+        double u = ((double)kptsA[matches[idx].queryIdx].x - cx_dst) * s_dst;
+        double v = ((double)kptsA[matches[idx].queryIdx].y - cy_dst) * s_dst;
+
+        double r1[8] = { x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y };
+        double rhs1 = u;
+
+        double r2[8] = { 0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y };
+        double rhs2 = v;
+
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 8; ++c) {
+                M_norm[r][c] += wt * (r1[r] * r1[c] + r2[r] * r2[c]);
+            }
+            b_norm[r] += wt * (r1[r] * rhs1 + r2[r] * rhs2);
+        }
+    }
+
+    // 3. Giải hệ phương trình 8x8
+    double sol[8] = {0};
+    if (SolveLinear8x8(M_norm, b_norm, sol)) {
+        double H_norm[9];
+        for (int i = 0; i < 8; ++i) H_norm[i] = sol[i];
+        H_norm[8] = 1.0;
+
+        // 4. Khôi phục tỷ lệ (Denormalize)
+        double T[9];
+        T[0] = H_norm[0] * s_src;
+        T[1] = H_norm[1] * s_src;
+        T[2] = H_norm[0] * (-s_src * cx_src) + H_norm[1] * (-s_src * cy_src) + H_norm[2];
+
+        T[3] = H_norm[3] * s_src;
+        T[4] = H_norm[4] * s_src;
+        T[5] = H_norm[3] * (-s_src * cx_src) + H_norm[4] * (-s_src * cy_src) + H_norm[5];
+
+        T[6] = H_norm[6] * s_src;
+        T[7] = H_norm[7] * s_src;
+        T[8] = H_norm[6] * (-s_src * cx_src) + H_norm[7] * (-s_src * cy_src) + H_norm[8];
+
+        double inv_s_dst = 1.0 / s_dst;
+        outH[0] = inv_s_dst * T[0] + cx_dst * T[6];
+        outH[1] = inv_s_dst * T[1] + cx_dst * T[7];
+        outH[2] = inv_s_dst * T[2] + cx_dst * T[8];
+
+        outH[3] = inv_s_dst * T[3] + cy_dst * T[6];
+        outH[4] = inv_s_dst * T[4] + cy_dst * T[7];
+        outH[5] = inv_s_dst * T[5] + cy_dst * T[8];
+
+        outH[6] = T[6];
+        outH[7] = T[7];
+        outH[8] = T[8];
+
+        if (fabs(outH[8]) > 1e-10) {
+            double inv_h8 = 1.0 / outH[8];
+            for (int i = 0; i < 9; ++i) outH[i] *= inv_h8;
+        }
+
+        if (IsValidHomography(outH, approx_wB, approx_hB)) {
+            free(inlier_indices);
+            return true;
+        }
+    }
+
+    // Fallback: Áp dụng mô hình Affine Homography 6-DOF nếu 8-DOF bị suy biến
+    double sum_xx = 0, sum_yy = 0, sum_xy = 0, sum_x = 0, sum_y = 0;
+    double sum_xu = 0, sum_yu = 0, sum_u = 0;
+    double sum_xv = 0, sum_yv = 0, sum_v = 0;
+    double N = 0.0;
+
+    for (int i = 0; i < num_inliers; ++i) {
+        int idx = inlier_indices[i];
+        double xb = (double)kptsB[matches[idx].trainIdx].x;
+        double yb = (double)kptsB[matches[idx].trainIdx].y;
+        double xa = (double)kptsA[matches[idx].queryIdx].x;
+        double ya = (double)kptsA[matches[idx].queryIdx].y;
+
+        int col = (int)(xb / cell_w);
+        int row = (int)(yb / cell_h);
+        if (col < 0) col = 0; if (col > 3) col = 3;
+        if (row < 0) row = 0; if (row > 3) row = 3;
+        int cell_cnt = cell_counts[row][col];
+        double wt = (cell_cnt > 0) ? (1.0 / sqrt((double)cell_cnt)) : 1.0;
+
+        sum_xx += wt * xb * xb; sum_yy += wt * yb * yb; sum_xy += wt * xb * yb;
+        sum_x  += wt * xb;      sum_y  += wt * yb;
+        sum_xu += wt * xb * xa; sum_yu += wt * yb * xa; sum_u  += wt * xa;
+        sum_xv += wt * xb * ya; sum_yv += wt * yb * ya; sum_v  += wt * ya;
+        N      += wt;
+    }
+    free(inlier_indices);
+
+    double C[3][3] = {
+        { sum_xx, sum_xy, sum_x },
+        { sum_xy, sum_yy, sum_y },
+        { sum_x,  sum_y,  N }
+    };
+    double detC = C[0][0]*(C[1][1]*C[2][2] - C[1][2]*C[2][1])
+                - C[0][1]*(C[1][0]*C[2][2] - C[1][2]*C[2][0])
+                + C[0][2]*(C[1][0]*C[2][1] - C[1][1]*C[2][0]);
+
+    if (fabs(detC) > 1e-7) {
+        double invDet = 1.0 / detC;
+        double a11 = ((C[1][1]*C[2][2] - C[1][2]*C[2][1])*sum_xu + (C[0][2]*C[2][1] - C[0][1]*C[2][2])*sum_yu + (C[0][1]*C[1][2] - C[0][2]*C[1][1])*sum_u) * invDet;
+        double a12 = ((C[1][2]*C[2][0] - C[1][0]*C[2][2])*sum_xu + (C[0][0]*C[2][2] - C[0][2]*C[2][0])*sum_yu + (C[0][2]*C[1][0] - C[0][0]*C[1][2])*sum_u) * invDet;
+        double tx  = ((C[1][0]*C[2][1] - C[1][1]*C[2][0])*sum_xu + (C[0][1]*C[2][0] - C[0][0]*C[2][1])*sum_yu + (C[0][0]*C[1][1] - C[0][1]*C[1][0])*sum_u) * invDet;
+
+        double a21 = ((C[1][1]*C[2][2] - C[1][2]*C[2][1])*sum_xv + (C[0][2]*C[2][1] - C[0][1]*C[2][2])*sum_yv + (C[0][1]*C[1][2] - C[0][2]*C[1][1])*sum_v) * invDet;
+        double a22 = ((C[1][2]*C[2][0] - C[1][0]*C[2][2])*sum_xv + (C[0][0]*C[2][2] - C[0][2]*C[2][0])*sum_yv + (C[0][2]*C[1][0] - C[0][0]*C[1][2])*sum_v) * invDet;
+        double ty  = ((C[1][0]*C[2][1] - C[1][1]*C[2][0])*sum_xv + (C[0][1]*C[2][0] - C[0][0]*C[2][1])*sum_yv + (C[0][0]*C[1][1] - C[0][1]*C[1][0])*sum_v) * invDet;
+
+        outH[0] = a11; outH[1] = a12; outH[2] = tx;
+        outH[3] = a21; outH[4] = a22; outH[5] = ty;
+        outH[6] = 0.0; outH[7] = 0.0; outH[8] = 1.0;
+
+        return IsValidHomography(outH, approx_wB, approx_hB);
+    }
+
+    return false;
+}
+
+// Tinh chỉnh phi tuyến H bằng Levenberg-Marquardt + trọng số Huber (IRLS), tối thiểu hóa sai số chiếu hình học
+static bool PolishHomographyLM(const Keypoint* kptsA, const Keypoint* kptsB,
+                               const Match* matches, int num_matches,
+                               double H[9], double gatePx, double huberPx,
+                               double ridgeMult,
+                               double approx_wB, double approx_hB) {
+    const double S = 1000.0;
+    int* idx = (int*)malloc((size_t)num_matches * sizeof(int));
+    if (!idx) return false;
+    int n = 0;
+    double gateSq = gatePx * gatePx;
+    double cx = 0.0, cy = 0.0;
+    for (int j = 0; j < num_matches; ++j) {
+        double xb = (double)kptsB[matches[j].trainIdx].x;
+        double yb = (double)kptsB[matches[j].trainIdx].y;
+        double w = H[6] * xb + H[7] * yb + H[8];
+        if (fabs(w) < 1e-7) continue;
+        double dx = (H[0] * xb + H[1] * yb + H[2]) / w - (double)kptsA[matches[j].queryIdx].x;
+        double dy = (H[3] * xb + H[4] * yb + H[5]) / w - (double)kptsA[matches[j].queryIdx].y;
+        if (dx * dx + dy * dy <= gateSq) {
+            idx[n++] = j;
+            cx += xb; cy += yb;
+        }
+    }
+    if (n < 12) { free(idx); return false; }
+    cx /= n; cy /= n;
+
+    double* P = (double*)malloc((size_t)n * 4 * sizeof(double));
+    if (!P) { free(idx); return false; }
+    for (int i = 0; i < n; ++i) {
+        const Match* m = &matches[idx[i]];
+        P[i * 4 + 0] = ((double)kptsB[m->trainIdx].x - cx) / S;
+        P[i * 4 + 1] = ((double)kptsB[m->trainIdx].y - cy) / S;
+        P[i * 4 + 2] = ((double)kptsA[m->queryIdx].x - cx) / S;
+        P[i * 4 + 3] = ((double)kptsA[m->queryIdx].y - cy) / S;
+    }
+    free(idx);
+
+    double T[9]    = { 1.0 / S, 0, -cx / S, 0, 1.0 / S, -cy / S, 0, 0, 1 };
+    double Tinv[9] = { S, 0, cx, 0, S, cy, 0, 0, 1 };
+    double tmp[9], Hn[9];
+    Mul3x3(T, H, tmp);
+    Mul3x3(tmp, Tinv, Hn);
+    if (fabs(Hn[8]) < 1e-12) { free(P); return false; }
+    for (int i = 0; i < 9; ++i) Hn[i] /= Hn[8];
+
+    const double c = huberPx / S;
+    double lambda = 1e-3;
+    const double ridge = ridgeMult * (double)n * c * c;
+
+    #define LM_COST(HH, OUT) do { \
+        double _s = 0.0; \
+        for (int i = 0; i < n; ++i) { \
+            double x = P[i*4], y = P[i*4+1]; \
+            double w = (HH)[6]*x + (HH)[7]*y + 1.0; \
+            if (fabs(w) < 1e-9) { _s += 1e6; continue; } \
+            double rx = ((HH)[0]*x + (HH)[1]*y + (HH)[2]) / w - P[i*4+2]; \
+            double ry = ((HH)[3]*x + (HH)[4]*y + (HH)[5]) / w - P[i*4+3]; \
+            double r = sqrt(rx*rx + ry*ry); \
+            _s += (r <= c) ? r*r : (2.0*c*r - c*c); \
+        } \
+        _s += ridge * ((HH)[6]*(HH)[6] + (HH)[7]*(HH)[7]); \
+        (OUT) = _s; } while (0)
+
+    double cost;
+    LM_COST(Hn, cost);
+
+    for (int it = 0; it < 30; ++it) {
+        double A[8][8] = {{0}};
+        double g[8] = {0};
+        for (int i = 0; i < n; ++i) {
+            double x = P[i*4], y = P[i*4+1];
+            double w = Hn[6]*x + Hn[7]*y + 1.0;
+            if (fabs(w) < 1e-9) continue;
+            double u = (Hn[0]*x + Hn[1]*y + Hn[2]) / w;
+            double v = (Hn[3]*x + Hn[4]*y + Hn[5]) / w;
+            double rx = u - P[i*4+2], ry = v - P[i*4+3];
+            double r = sqrt(rx*rx + ry*ry);
+            double wt = (r <= c) ? 1.0 : c / r;
+            double iw = 1.0 / w;
+            double J1[8] = { x*iw, y*iw, iw, 0, 0, 0, -u*x*iw, -u*y*iw };
+            double J2[8] = { 0, 0, 0, x*iw, y*iw, iw, -v*x*iw, -v*y*iw };
+            for (int a = 0; a < 8; ++a) {
+                g[a] += wt * (J1[a] * rx + J2[a] * ry);
+                for (int b = 0; b < 8; ++b)
+                    A[a][b] += wt * (J1[a] * J1[b] + J2[a] * J2[b]);
+            }
+        }
+        g[6] += ridge * Hn[6]; g[7] += ridge * Hn[7];
+        A[6][6] += ridge; A[7][7] += ridge;
+        bool improved = false;
+        for (int tries = 0; tries < 10 && !improved; ++tries) {
+            double Ad[8][8], rhs[8], delta[8] = {0};
+            for (int a = 0; a < 8; ++a) {
+                for (int b = 0; b < 8; ++b) Ad[a][b] = A[a][b];
+                Ad[a][a] += lambda * (A[a][a] + 1e-9);
+                rhs[a] = -g[a];
+            }
+            if (!SolveLinear8x8(Ad, rhs, delta)) { lambda *= 10.0; continue; }
+            double Hc[9];
+            for (int k = 0; k < 8; ++k) Hc[k] = Hn[k] + delta[k];
+            Hc[8] = 1.0;
+            double newCost;
+            LM_COST(Hc, newCost);
+            if (newCost < cost) {
+                double dn = 0.0;
+                for (int k = 0; k < 8; ++k) dn += delta[k] * delta[k];
+                memcpy(Hn, Hc, sizeof(Hn));
+                bool converged = (cost - newCost) < 1e-12 * (cost + 1e-30) || dn < 1e-20;
+                cost = newCost;
+                lambda *= 0.3;
+                improved = true;
+                if (converged) it = 1000;
+            } else {
+                lambda *= 10.0;
+            }
+        }
+        if (!improved) break;
+    }
+    #undef LM_COST
+    free(P);
+
+    double outH[9];
+    Mul3x3(Tinv, Hn, tmp);
+    Mul3x3(tmp, T, outH);
+    if (fabs(outH[8]) < 1e-12) return false;
+    for (int i = 0; i < 9; ++i) outH[i] /= outH[8];
+    if (!IsValidHomography(outH, approx_wB, approx_hB)) return false;
+    memcpy(H, outH, sizeof(outH));
+    return true;
+}
+
+// --- 5.6 THUẬT TOÁN PROSAC & FUNCTION CHÍNH ---
 
 // Hàm so sánh dùng qsort sắp xếp match theo thứ tự khoảng cách tăng dần (Ranking)
 static int CompareMatchesAsc(const void* a, const void* b) {
@@ -1745,7 +1704,7 @@ static int CompareMatchesAsc(const void* a, const void* b) {
     return 0;
 }
 
-// Function riêng 5.3: Ước lượng Homography bằng PROSAC (Progressive Sample Consensus dựa trên Match Ranking & Phân bố không gian)
+// Ước lượng Homography bằng PROSAC (Progressive Sample Consensus dựa trên Match Ranking & Phân bố không gian)
 void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Match* matches, int num_matches, float* out_H, int max_iters) {
     // Khởi tạo ma trận đơn vị 3x3
     out_H[0] = 1.0f; out_H[1] = 0.0f; out_H[2] = 0.0f;
@@ -1780,7 +1739,7 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
 
     int pool_size = 4;
     int iters_for_pool = (max_iters / (num_matches * 2) > 0) ? (max_iters / (num_matches * 2)) : 1;
-    double min_sample_dist = (approx_wB >= 2000.0) ? 15.0 : 8.0; // Khoảng cách tối thiểu tránh điểm trùng lặp
+    double min_sample_dist = (approx_wB >= 2000.0) ? 15.0 : 8.0;
     double min_dist_sq = min_sample_dist * min_sample_dist;
 
     for (int iter = 0; iter < max_iters; ++iter) {
@@ -1824,7 +1783,7 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
                 dstPts[k][0] = (double)pA->x; dstPts[k][1] = (double)pA->y;
             }
 
-            // Kiểm tra 4 điểm không bị trùng lặp hoặc dồn cục quá gần (< 8-15 px)
+            // Kiểm tra 4 điểm không bị dồn cục quá gần nhau
             spatial_ok = true;
             for (int i = 0; i < 4 && spatial_ok; ++i) {
                 for (int j = i + 1; j < 4; ++j) {
@@ -1833,7 +1792,7 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
                     if (dxb * dxb + dyb * dyb < min_dist_sq) { spatial_ok = false; break; }
                 }
             }
-            if (pool_size <= 6) spatial_ok = true; // Ở các mẫu đầu tiên cho phép lấy
+            if (pool_size <= 6) spatial_ok = true;
         }
 
         double curH[9];
@@ -1857,13 +1816,11 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
         }
     }
 
-    // BƯỚC TINH CHỈNH CUỐI CÙNG: Tối ưu hóa lại H trên TOÀN BỘ tập Inliers bằng Overdetermined DLT (Least Squares)
-    // Triệt tiêu sai số làm tròn và nhiễu sub-pixel của 4 điểm mẫu ngẫu nhiên
+    // Tinh chỉnh 1: Tối ưu hóa lại H trên TOÀN BỘ tập Inliers bằng Overdetermined DLT (Least Squares)
     if (bestInliers >= 6) {
         double refinedH[9];
         if (RefineHomographyAllInliers(kptsA, kptsB, sorted_matches, num_matches, bestH, threshSq, approx_wB, approx_hB, refinedH)) {
             int refinedInliers = v0_stage5_count_inliers(kptsA, kptsB, sorted_matches, num_matches, refinedH, threshSq);
-            printf("Stage 5 PROSAC Refinement (All Inliers Least Squares): Inliers %d -> %d | Toi uu toan cuc thanh cong!\n", bestInliers, refinedInliers);
             if (refinedInliers >= bestInliers - 3) {
                 memcpy(bestH, refinedH, sizeof(bestH));
                 bestInliers = refinedInliers;
@@ -1871,8 +1828,7 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
         }
     }
 
-    // BƯỚC TINH CHỈNH PHI TUYẾN: LM + Huber trên sai số chiếu hình học, thu hẹp dần ngưỡng chọn inlier (annealing)
-    // để loại các cặp lệch lớn khỏi hàm mục tiêu, H khớp chính xác hơn trên các điểm tốt.
+    // Tinh chỉnh 2: Tinh chỉnh phi tuyến LM + Huber trên sai số chiếu hình học
     if (bestInliers >= 12) {
         int c0 = 0;
         double rmse0 = HomographyInlierRMSE(kptsA, kptsB, sorted_matches, num_matches, bestH, threshSq, &c0);
@@ -1880,37 +1836,29 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
         memcpy(polished, bestH, sizeof(polished));
         double bestPolRmse = rmse0;
         int bestPolCnt = c0;
-        const double ridges[6] = { 0.0, 1e2, 1e3, 1e4, 1e5, 1e6 };
-        for (int ri = 0; ri < 6; ++ri) {
+        const double ridges[2] = { 1e2, 1e4 };
+        for (int ri = 0; ri < 2; ++ri) {
             double cand[9];
             memcpy(cand, bestH, sizeof(cand));
-            double gates[3] = { thresh, 0.7 * thresh, 0.5 * thresh };
-            bool ok = false;
-            for (int s = 0; s < 3; ++s) {
-                double g = gates[s] < 2.5 ? 2.5 : gates[s];
-                if (PolishHomographyLM(kptsA, kptsB, sorted_matches, num_matches, cand, g, 1.5, ridges[ri], approx_wB, approx_hB)) ok = true;
-            }
-            if (!ok) continue;
-            int cc = 0;
-            double rm = HomographyInlierRMSE(kptsA, kptsB, sorted_matches, num_matches, cand, threshSq, &cc);
-            printf("  [LM ridge=%g] inliers %d | RMSE %.3f px | h6=%.2e h7=%.2e\n", ridges[ri], cc, rm, cand[6], cand[7]);
-            if (cc >= c0 - 2 && rm < bestPolRmse) {
-                bestPolRmse = rm; bestPolCnt = cc;
-                memcpy(polished, cand, sizeof(polished));
+            double g = thresh < 2.5 ? 2.5 : thresh;
+            if (PolishHomographyLM(kptsA, kptsB, sorted_matches, num_matches, cand, g, 1.5, ridges[ri], approx_wB, approx_hB)) {
+                int cc = 0;
+                double rm = HomographyInlierRMSE(kptsA, kptsB, sorted_matches, num_matches, cand, threshSq, &cc);
+                if (cc >= c0 - 2 && rm < bestPolRmse) {
+                    bestPolRmse = rm;
+                    bestPolCnt = cc;
+                    memcpy(polished, cand, sizeof(polished));
+                }
             }
         }
-        int c1 = bestPolCnt;
-        double rmse1 = bestPolRmse;
-        printf("Stage 5 LM Polish: inliers %d -> %d | RMSE %.3f px -> %.3f px\n", c0, c1, rmse0, rmse1);
-        if (c1 >= c0 - 2 && rmse1 < rmse0) {
+        if (bestPolCnt >= c0 - 2 && bestPolRmse < rmse0) {
             memcpy(bestH, polished, sizeof(bestH));
-            bestInliers = c1;
+            bestInliers = bestPolCnt;
         }
     }
 
     free(sorted_matches);
 
-    printf("Stage 5 PROSAC: bestInliers = %d / %d matches\n", bestInliers, num_matches);
     int min_required_inliers = 10;
     if (min_required_inliers > (int)(0.06 * num_matches)) {
         min_required_inliers = (int)(0.06 * num_matches);
@@ -1923,7 +1871,7 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
             out_H[i] = (float)bestH[i];
         }
     } else {
-        printf("Stage 5 PROSAC: Warning: inliers (%d) below threshold (%d). Fallback to Identity.\n", bestInliers, min_required_inliers);
+        printf("Stage 5 PROSAC: Canh bao: inliers (%d) duoi nguong (%d). Dung ma tran don vi.\n", bestInliers, min_required_inliers);
         out_H[0] = 1.0f; out_H[1] = 0.0f; out_H[2] = 0.0f;
         out_H[3] = 0.0f; out_H[4] = 1.0f; out_H[5] = 0.0f;
         out_H[6] = 0.0f; out_H[7] = 0.0f; out_H[8] = 1.0f;
@@ -1934,6 +1882,7 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
 void v0_estimate_homography(Keypoint* kptsA, Keypoint* kptsB, Match* matches, int num_matches, float* out_H) {
     v0_stage5_estimate_homography_prosac(kptsA, kptsB, matches, num_matches, out_H, P_RANSAC_ITERS);
 }
+
 
 // ============================================================================
 // STAGE 6: WARP AND BLEND (TỰ ĐỘNG CANVAS, NỀN TRẮNG, HÌNH THANG, FEATHER BLENDING)

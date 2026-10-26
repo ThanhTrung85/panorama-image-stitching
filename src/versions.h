@@ -38,6 +38,11 @@ void v0_warp_and_blend(unsigned char* imgA, int wA, int hA,
                        unsigned char* imgB, int wB, int hB, 
                        float* H, unsigned char* img_out_panorama, int out_w, int out_h);
 
+// Tiện ích tính kích thước canvas tự động dựa trên phép chiếu H
+void v0_compute_canvas(int wA, int hA, int wB, int hB, const float* H,
+                       int max_dim,
+                       int* out_w, int* out_h, float* off_x, float* off_y);
+
 #ifdef __cplusplus
 }
 #endif
