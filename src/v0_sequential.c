@@ -37,31 +37,9 @@
 // ============================================================================
 // CẤU HÌNH STAGE 6: WARP & BLEND (TỰ ĐỘNG CANVAS, NỀN TRẮNG, HÌNH THANG)
 // ============================================================================
-#ifndef USE_LEGACY_CANVAS
-#define USE_LEGACY_CANVAS           0     // 1: Canvas cũ cố định (0,0) nền đen | 0: Canvas tự động nền trắng
-#endif
-
-#define WARP_MODE_SINGLE_REF        0     // 0: Anh A lam goc phang (chu nhat), Anh B warp theo H (hinh thang)
-#define WARP_MODE_MIDPLANE          1     // 1: Mat phang giua (Mid-plane): Ca 2 anh deu loe 2 bien ngoai, that o giua (Figure 1)
-#ifndef WARP_MODE
-#define WARP_MODE                   WARP_MODE_MIDPLANE
-#endif
-#define MIDPLANE_FLARE_SLOPE        0.14f // Do doc mo rong 2 bien ngoai (~14% flare giong Figure 1)
-
-#define BLEND_MODE_AVERAGE          0     // Blending trung bình cộng (A+B)/2
-#define BLEND_MODE_FEATHER          1     // Blending trọng số khoảng cách mép (Feathering)
-#define BLEND_MODE_MULTIBAND        2     // Seamline + Multi-band Blending (Burt & Adelson)
-#ifndef BLEND_MODE
-#define BLEND_MODE                  BLEND_MODE_MULTIBAND
-#endif
-
 #define CANVAS_MAX_DIM              8000  // Giới hạn chiều tối đa canvas (chống tràn RAM)
 #define CANVAS_PADDING              15    // Viền đệm quanh bounding box (pixel)
-
-#ifndef DRAW_OUTLINES
-#define DRAW_OUTLINES               0     // 1: Vẽ khung viền đỏ (A) và xanh dương (B) như Figure 1 | 0: Tắt
-#endif
-#define OUTLINE_THICKNESS           3     // Độ dày nét viền (pixel)
+#define MIDPLANE_FLARE_SLOPE        0.14f // Độ dốc mở rộng 2 biên ngoài (~14% flare)
 
 // ============================================================================
 // HẰNG SỐ VÀ CẤU HÌNH QUY CHUẨN ĐỒ ÁN (ĐỒNG BỘ CHO V0, V1, V2...)
@@ -143,7 +121,7 @@ void v0_preprocess(unsigned char* img_in_rgb, unsigned char* img_out_gray, int w
     v0_stage1_rgb_to_gray(img_in_rgb, img_out_gray, width, height);
 
     // 2. Làm mượt bằng Gaussian Blur 7-tap tách rời (Separable: Quét ngang rồi quét dọc)
-    // Bảo toàn độ đồng nhất gradient cho Harris Detector và thứ tự cường độ sáng cho BRIEF Descriptor
+    v0_stage1_gaussian_blur(img_out_gray, width, height);
 }
 
 // ============================================================================
@@ -732,18 +710,6 @@ static bool SolveLinear8x8(double A[8][8], double b[8], double x[8]) {
         if (fabs(A[row][row]) < 1e-12) return false;
         x[row] = sum / A[row][row];
     }
-    return true;
-}
-
-// Nhân 2 ma trận 3x3: C = A * B
-static void Mul3x3(const double A[9], const double B[9], double C[9]) {
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            C[r * 3 + c] = A[r * 3 + 0] * B[0 * 3 + c] +
-                           A[r * 3 + 1] * B[1 * 3 + c] +
-                           A[r * 3 + 2] * B[2 * 3 + c];
-        }
-    }
 }
 
 // --- 5.2 ƯỚC LƯỢNG HOMOGRAPHY CƠ BẢN (DLT 4 ĐIỂM & AFFINE 3 ĐIỂM) ---
@@ -986,29 +952,6 @@ int v0_stage5_count_inliers(const Keypoint* kptsA, const Keypoint* kptsB,
     return curInliers;
 }
 
-// Tính RMSE sai số chiếu lại (pixel) trên toàn bộ inliers
-static double HomographyInlierRMSE(const Keypoint* kptsA, const Keypoint* kptsB,
-                                   const Match* matches, int num_matches,
-                                   const double H[9], double threshSq, int* out_count) {
-    double sum = 0.0;
-    int cnt = 0;
-    for (int j = 0; j < num_matches; ++j) {
-        double xb = (double)kptsB[matches[j].trainIdx].x;
-        double yb = (double)kptsB[matches[j].trainIdx].y;
-        double w = H[6] * xb + H[7] * yb + H[8];
-        if (fabs(w) < 1e-7) continue;
-        double dx = (H[0] * xb + H[1] * yb + H[2]) / w - (double)kptsA[matches[j].queryIdx].x;
-        double dy = (H[3] * xb + H[4] * yb + H[5]) / w - (double)kptsA[matches[j].queryIdx].y;
-        double d2 = dx * dx + dy * dy;
-        if (d2 <= threshSq) {
-            sum += d2;
-            cnt++;
-        }
-    }
-    if (out_count) *out_count = cnt;
-    return (cnt > 0) ? sqrt(sum / (double)cnt) : 1e9;
-}
-
 // Chấm điểm bao phủ không gian (Spatial Grid Coverage Scoring):
 // Chia ảnh B thành lưới 4x4 ô. Giả thuyết tốt là giả thuyết có inlier trải đều qua nhiều ô lưới,
 // thay vì tất cả inlier bị dồn cục vào 1-2 ô nhỏ.
@@ -1231,194 +1174,10 @@ static bool RefineHomographyAllInliers(const Keypoint* kptsA, const Keypoint* kp
         }
     }
 
-    // Fallback: Áp dụng mô hình Affine Homography 6-DOF nếu 8-DOF bị suy biến
-    double sum_xx = 0, sum_yy = 0, sum_xy = 0, sum_x = 0, sum_y = 0;
-    double sum_xu = 0, sum_yu = 0, sum_u = 0;
-    double sum_xv = 0, sum_yv = 0, sum_v = 0;
-    double N = 0.0;
-
-    for (int i = 0; i < num_inliers; ++i) {
-        int idx = inlier_indices[i];
-        double xb = (double)kptsB[matches[idx].trainIdx].x;
-        double yb = (double)kptsB[matches[idx].trainIdx].y;
-        double xa = (double)kptsA[matches[idx].queryIdx].x;
-        double ya = (double)kptsA[matches[idx].queryIdx].y;
-
-        int col = (int)(xb / cell_w);
-        int row = (int)(yb / cell_h);
-        if (col < 0) col = 0; if (col > 3) col = 3;
-        if (row < 0) row = 0; if (row > 3) row = 3;
-        int cell_cnt = cell_counts[row][col];
-        double wt = (cell_cnt > 0) ? (1.0 / sqrt((double)cell_cnt)) : 1.0;
-
-        sum_xx += wt * xb * xb; sum_yy += wt * yb * yb; sum_xy += wt * xb * yb;
-        sum_x  += wt * xb;      sum_y  += wt * yb;
-        sum_xu += wt * xb * xa; sum_yu += wt * yb * xa; sum_u  += wt * xa;
-        sum_xv += wt * xb * ya; sum_yv += wt * yb * ya; sum_v  += wt * ya;
-        N      += wt;
-    }
     free(inlier_indices);
-
-    double C[3][3] = {
-        { sum_xx, sum_xy, sum_x },
-        { sum_xy, sum_yy, sum_y },
-        { sum_x,  sum_y,  N }
-    };
-    double detC = C[0][0]*(C[1][1]*C[2][2] - C[1][2]*C[2][1])
-                - C[0][1]*(C[1][0]*C[2][2] - C[1][2]*C[2][0])
-                + C[0][2]*(C[1][0]*C[2][1] - C[1][1]*C[2][0]);
-
-    if (fabs(detC) > 1e-7) {
-        double invDet = 1.0 / detC;
-        double a11 = ((C[1][1]*C[2][2] - C[1][2]*C[2][1])*sum_xu + (C[0][2]*C[2][1] - C[0][1]*C[2][2])*sum_yu + (C[0][1]*C[1][2] - C[0][2]*C[1][1])*sum_u) * invDet;
-        double a12 = ((C[1][2]*C[2][0] - C[1][0]*C[2][2])*sum_xu + (C[0][0]*C[2][2] - C[0][2]*C[2][0])*sum_yu + (C[0][2]*C[1][0] - C[0][0]*C[1][2])*sum_u) * invDet;
-        double tx  = ((C[1][0]*C[2][1] - C[1][1]*C[2][0])*sum_xu + (C[0][1]*C[2][0] - C[0][0]*C[2][1])*sum_yu + (C[0][0]*C[1][1] - C[0][1]*C[1][0])*sum_u) * invDet;
-
-        double a21 = ((C[1][1]*C[2][2] - C[1][2]*C[2][1])*sum_xv + (C[0][2]*C[2][1] - C[0][1]*C[2][2])*sum_yv + (C[0][1]*C[1][2] - C[0][2]*C[1][1])*sum_v) * invDet;
-        double a22 = ((C[1][2]*C[2][0] - C[1][0]*C[2][2])*sum_xv + (C[0][0]*C[2][2] - C[0][2]*C[2][0])*sum_yv + (C[0][2]*C[1][0] - C[0][0]*C[1][2])*sum_v) * invDet;
-        double ty  = ((C[1][0]*C[2][1] - C[1][1]*C[2][0])*sum_xv + (C[0][1]*C[2][0] - C[0][0]*C[2][1])*sum_yv + (C[0][0]*C[1][1] - C[0][1]*C[1][0])*sum_v) * invDet;
-
-        outH[0] = a11; outH[1] = a12; outH[2] = tx;
-        outH[3] = a21; outH[4] = a22; outH[5] = ty;
-        outH[6] = 0.0; outH[7] = 0.0; outH[8] = 1.0;
-
-        return IsValidHomography(outH, approx_wB, approx_hB);
-    }
-
     return false;
 }
 
-// Tinh chỉnh phi tuyến H bằng Levenberg-Marquardt + trọng số Huber (IRLS), tối thiểu hóa sai số chiếu hình học
-static bool PolishHomographyLM(const Keypoint* kptsA, const Keypoint* kptsB,
-                               const Match* matches, int num_matches,
-                               double H[9], double gatePx, double huberPx,
-                               double ridgeMult,
-                               double approx_wB, double approx_hB) {
-    const double S = 1000.0;
-    int* idx = (int*)malloc((size_t)num_matches * sizeof(int));
-    if (!idx) return false;
-    int n = 0;
-    double gateSq = gatePx * gatePx;
-    double cx = 0.0, cy = 0.0;
-    for (int j = 0; j < num_matches; ++j) {
-        double xb = (double)kptsB[matches[j].trainIdx].x;
-        double yb = (double)kptsB[matches[j].trainIdx].y;
-        double w = H[6] * xb + H[7] * yb + H[8];
-        if (fabs(w) < 1e-7) continue;
-        double dx = (H[0] * xb + H[1] * yb + H[2]) / w - (double)kptsA[matches[j].queryIdx].x;
-        double dy = (H[3] * xb + H[4] * yb + H[5]) / w - (double)kptsA[matches[j].queryIdx].y;
-        if (dx * dx + dy * dy <= gateSq) {
-            idx[n++] = j;
-            cx += xb; cy += yb;
-        }
-    }
-    if (n < 12) { free(idx); return false; }
-    cx /= n; cy /= n;
-
-    double* P = (double*)malloc((size_t)n * 4 * sizeof(double));
-    if (!P) { free(idx); return false; }
-    for (int i = 0; i < n; ++i) {
-        const Match* m = &matches[idx[i]];
-        P[i * 4 + 0] = ((double)kptsB[m->trainIdx].x - cx) / S;
-        P[i * 4 + 1] = ((double)kptsB[m->trainIdx].y - cy) / S;
-        P[i * 4 + 2] = ((double)kptsA[m->queryIdx].x - cx) / S;
-        P[i * 4 + 3] = ((double)kptsA[m->queryIdx].y - cy) / S;
-    }
-    free(idx);
-
-    double T[9]    = { 1.0 / S, 0, -cx / S, 0, 1.0 / S, -cy / S, 0, 0, 1 };
-    double Tinv[9] = { S, 0, cx, 0, S, cy, 0, 0, 1 };
-    double tmp[9], Hn[9];
-    Mul3x3(T, H, tmp);
-    Mul3x3(tmp, Tinv, Hn);
-    if (fabs(Hn[8]) < 1e-12) { free(P); return false; }
-    for (int i = 0; i < 9; ++i) Hn[i] /= Hn[8];
-
-    const double c = huberPx / S;
-    double lambda = 1e-3;
-    const double ridge = ridgeMult * (double)n * c * c;
-
-    #define LM_COST(HH, OUT) do { \
-        double _s = 0.0; \
-        for (int i = 0; i < n; ++i) { \
-            double x = P[i*4], y = P[i*4+1]; \
-            double w = (HH)[6]*x + (HH)[7]*y + 1.0; \
-            if (fabs(w) < 1e-9) { _s += 1e6; continue; } \
-            double rx = ((HH)[0]*x + (HH)[1]*y + (HH)[2]) / w - P[i*4+2]; \
-            double ry = ((HH)[3]*x + (HH)[4]*y + (HH)[5]) / w - P[i*4+3]; \
-            double r = sqrt(rx*rx + ry*ry); \
-            _s += (r <= c) ? r*r : (2.0*c*r - c*c); \
-        } \
-        _s += ridge * ((HH)[6]*(HH)[6] + (HH)[7]*(HH)[7]); \
-        (OUT) = _s; } while (0)
-
-    double cost;
-    LM_COST(Hn, cost);
-
-    for (int it = 0; it < 30; ++it) {
-        double A[8][8] = {{0}};
-        double g[8] = {0};
-        for (int i = 0; i < n; ++i) {
-            double x = P[i*4], y = P[i*4+1];
-            double w = Hn[6]*x + Hn[7]*y + 1.0;
-            if (fabs(w) < 1e-9) continue;
-            double u = (Hn[0]*x + Hn[1]*y + Hn[2]) / w;
-            double v = (Hn[3]*x + Hn[4]*y + Hn[5]) / w;
-            double rx = u - P[i*4+2], ry = v - P[i*4+3];
-            double r = sqrt(rx*rx + ry*ry);
-            double wt = (r <= c) ? 1.0 : c / r;
-            double iw = 1.0 / w;
-            double J1[8] = { x*iw, y*iw, iw, 0, 0, 0, -u*x*iw, -u*y*iw };
-            double J2[8] = { 0, 0, 0, x*iw, y*iw, iw, -v*x*iw, -v*y*iw };
-            for (int a = 0; a < 8; ++a) {
-                g[a] += wt * (J1[a] * rx + J2[a] * ry);
-                for (int b = 0; b < 8; ++b)
-                    A[a][b] += wt * (J1[a] * J1[b] + J2[a] * J2[b]);
-            }
-        }
-        g[6] += ridge * Hn[6]; g[7] += ridge * Hn[7];
-        A[6][6] += ridge; A[7][7] += ridge;
-        bool improved = false;
-        for (int tries = 0; tries < 10 && !improved; ++tries) {
-            double Ad[8][8], rhs[8], delta[8] = {0};
-            for (int a = 0; a < 8; ++a) {
-                for (int b = 0; b < 8; ++b) Ad[a][b] = A[a][b];
-                Ad[a][a] += lambda * (A[a][a] + 1e-9);
-                rhs[a] = -g[a];
-            }
-            if (!SolveLinear8x8(Ad, rhs, delta)) { lambda *= 10.0; continue; }
-            double Hc[9];
-            for (int k = 0; k < 8; ++k) Hc[k] = Hn[k] + delta[k];
-            Hc[8] = 1.0;
-            double newCost;
-            LM_COST(Hc, newCost);
-            if (newCost < cost) {
-                double dn = 0.0;
-                for (int k = 0; k < 8; ++k) dn += delta[k] * delta[k];
-                memcpy(Hn, Hc, sizeof(Hn));
-                bool converged = (cost - newCost) < 1e-12 * (cost + 1e-30) || dn < 1e-20;
-                cost = newCost;
-                lambda *= 0.3;
-                improved = true;
-                if (converged) it = 1000;
-            } else {
-                lambda *= 10.0;
-            }
-        }
-        if (!improved) break;
-    }
-    #undef LM_COST
-    free(P);
-
-    double outH[9];
-    Mul3x3(Tinv, Hn, tmp);
-    Mul3x3(tmp, T, outH);
-    if (fabs(outH[8]) < 1e-12) return false;
-    for (int i = 0; i < 9; ++i) outH[i] /= outH[8];
-    if (!IsValidHomography(outH, approx_wB, approx_hB)) return false;
-    memcpy(H, outH, sizeof(outH));
-    return true;
-}
 
 // --- 5.6 THUẬT TOÁN PROSAC & FUNCTION CHÍNH ---
 
@@ -1555,34 +1314,6 @@ void v0_stage5_estimate_homography_prosac(Keypoint* kptsA, Keypoint* kptsB, Matc
         }
     }
 
-    // Tinh chỉnh 2: Tinh chỉnh phi tuyến LM + Huber trên sai số chiếu hình học
-    if (bestInliers >= 12) {
-        int c0 = 0;
-        double rmse0 = HomographyInlierRMSE(kptsA, kptsB, sorted_matches, num_matches, bestH, threshSq, &c0);
-        double polished[9];
-        memcpy(polished, bestH, sizeof(polished));
-        double bestPolRmse = rmse0;
-        int bestPolCnt = c0;
-        const double ridges[2] = { 1e2, 1e4 };
-        for (int ri = 0; ri < 2; ++ri) {
-            double cand[9];
-            memcpy(cand, bestH, sizeof(cand));
-            double g = thresh < 2.5 ? 2.5 : thresh;
-            if (PolishHomographyLM(kptsA, kptsB, sorted_matches, num_matches, cand, g, 1.5, ridges[ri], approx_wB, approx_hB)) {
-                int cc = 0;
-                double rm = HomographyInlierRMSE(kptsA, kptsB, sorted_matches, num_matches, cand, threshSq, &cc);
-                if (cc >= c0 - 2 && rm < bestPolRmse) {
-                    bestPolRmse = rm;
-                    bestPolCnt = cc;
-                    memcpy(polished, cand, sizeof(polished));
-                }
-            }
-        }
-        if (bestPolCnt >= c0 - 2 && bestPolRmse < rmse0) {
-            memcpy(bestH, polished, sizeof(bestH));
-            bestInliers = bestPolCnt;
-        }
-    }
 
     free(sorted_matches);
 
@@ -1814,73 +1545,7 @@ void v0_compute_canvas(int wA, int hA, int wB, int hB, const float* H,
     }
 }
 
-// BƯỚC 4: Vẽ đường thẳng bằng thuật toán Bresenham với độ dày chỉ định
-static void draw_line_bresenham(unsigned char* img, int w, int h, int x0, int y0, int x1, int y1,
-                                unsigned char r, unsigned char g, unsigned char b, int thickness) {
-    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy, e2;
-    int radius = thickness / 2;
 
-    while (1) {
-        for (int ty = -radius; ty <= radius; ++ty) {
-            for (int tx = -radius; tx <= radius; ++tx) {
-                int px = x0 + tx;
-                int py = y0 + ty;
-                if (px >= 0 && px < w && py >= 0 && py < h) {
-                    int idx = (py * w + px) * 3;
-                    img[idx]     = r;
-                    img[idx + 1] = g;
-                    img[idx + 2] = b;
-                }
-            }
-        }
-        if (x0 == x1 && y0 == y1) break;
-        e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x0 += sx; }
-        if (e2 <= dx) { err += dx; y0 += sy; }
-    }
-}
-
-// BƯỚC 4: Vẽ khung viền minh họa (Hình thang ảnh A màu đỏ, Hình thang ảnh B màu xanh dương)
-static void draw_trapezoid_outlines(unsigned char* img_out, int out_w, int out_h,
-                                    int wA, int hA, int wB, int hB,
-                                    const float* H, float off_x, float off_y) {
-    // 1. Khung hình thang ảnh A (Đỏ): 4 góc của ảnh A sau phối cảnh
-    float cA[4][2] = { {0, 0}, {(float)wA, 0}, {(float)wA, (float)hA}, {0, (float)hA} };
-    int ax[4], ay[4];
-    for (int i = 0; i < 4; ++i) {
-        float xm, ym;
-        helper_project_midplane(cA[i][0], cA[i][1], wA, hA, H, &xm, &ym);
-        ax[i] = (int)(xm + off_x + 0.5f);
-        ay[i] = (int)(ym + off_y + 0.5f);
-    }
-    for (int i = 0; i < 4; ++i) {
-        int next = (i + 1) % 4;
-        draw_line_bresenham(img_out, out_w, out_h, ax[i], ay[i], ax[next], ay[next], 255, 30, 30, OUTLINE_THICKNESS);
-    }
-
-    // 2. Khung hình thang ảnh B (Xanh dương): 4 góc ảnh B chiếu qua H và Midplane
-    float cB[4][2] = { {0, 0}, {(float)wB, 0}, {(float)wB, (float)hB}, {0, (float)hB} };
-    int bx[4], by[4];
-    for (int i = 0; i < 4; ++i) {
-        float wb = H[6] * cB[i][0] + H[7] * cB[i][1] + H[8];
-        if (fabsf(wb) > 1e-6f) {
-            float xa = (H[0] * cB[i][0] + H[1] * cB[i][1] + H[2]) / wb;
-            float ya = (H[3] * cB[i][0] + H[4] * cB[i][1] + H[5]) / wb;
-            float xm, ym;
-            helper_project_midplane(xa, ya, wA, hA, H, &xm, &ym);
-            bx[i] = (int)(xm + off_x + 0.5f);
-            by[i] = (int)(ym + off_y + 0.5f);
-        } else {
-            bx[i] = 0; by[i] = 0;
-        }
-    }
-    for (int i = 0; i < 4; ++i) {
-        int next = (i + 1) % 4;
-        draw_line_bresenham(img_out, out_w, out_h, bx[i], by[i], bx[next], by[next], 30, 120, 255, OUTLINE_THICKNESS);
-    }
-}
 
 // ============================================================================
 // SEAMLINE + MULTI-BAND BLENDING (BURT & ADELSON 2-BAND PYRAMID FUSION)
@@ -2142,64 +1807,6 @@ void v0_warp_and_blend(unsigned char* imgA_rgb, int wA, int hA,
                        float* H, unsigned char* img_out_panorama, int out_w, int out_h) {
     if (!imgA_rgb || !imgB_rgb || !H || !img_out_panorama || out_w <= 0 || out_h <= 0) return;
 
-#if USE_LEGACY_CANVAS
-    // =========================================================================
-    // CHẾ ĐỘ CŨ (USE_LEGACY_CANVAS = 1): Ảnh A cố định tại (0,0), nền đen, (A+B)/2
-    // =========================================================================
-    float H_inv[9];
-    helper_invert_3x3(H, H_inv);
-
-    for (int y = 0; y < out_h; y++) {
-        for (int x = 0; x < out_w; x++) {
-            int out_idx = (y * out_w + x) * 3;
-            unsigned char colorA[3] = {0, 0, 0};
-            int in_A = 0;
-
-            if (x < wA && y < hA) {
-                int a_idx = (y * wA + x) * 3;
-                colorA[0] = imgA_rgb[a_idx];
-                colorA[1] = imgA_rgb[a_idx + 1];
-                colorA[2] = imgA_rgb[a_idx + 2];
-                in_A = 1;
-            }
-
-            unsigned char colorB[3] = {0, 0, 0};
-            int in_B = 0;
-            float w_B = H_inv[6] * x + H_inv[7] * y + H_inv[8];
-
-            if (fabsf(w_B) > 1e-6f) {
-                float x_B = (H_inv[0] * x + H_inv[1] * y + H_inv[2]) / w_B;
-                float y_B = (H_inv[3] * x + H_inv[4] * y + H_inv[5]) / w_B;
-
-                if (x_B >= 0.0f && x_B < (float)(wB - 1) && y_B >= 0.0f && y_B < (float)(hB - 1)) {
-                    helper_bilinear_interpolate(imgB_rgb, wB, hB, x_B, y_B, colorB);
-                    in_B = 1;
-                }
-            }
-
-            if (in_A && in_B) {
-                img_out_panorama[out_idx]     = (unsigned char)(((int)colorA[0] + (int)colorB[0]) / 2);
-                img_out_panorama[out_idx + 1] = (unsigned char)(((int)colorA[1] + (int)colorB[1]) / 2);
-                img_out_panorama[out_idx + 2] = (unsigned char)(((int)colorA[2] + (int)colorB[2]) / 2);
-            } else if (in_A) {
-                img_out_panorama[out_idx]     = colorA[0];
-                img_out_panorama[out_idx + 1] = colorA[1];
-                img_out_panorama[out_idx + 2] = colorA[2];
-            } else if (in_B) {
-                img_out_panorama[out_idx]     = colorB[0];
-                img_out_panorama[out_idx + 1] = colorB[1];
-                img_out_panorama[out_idx + 2] = colorB[2];
-            } else {
-                img_out_panorama[out_idx]     = 0;
-                img_out_panorama[out_idx + 1] = 0;
-                img_out_panorama[out_idx + 2] = 0;
-            }
-        }
-    }
-#else
-    // =========================================================================
-    // CHẾ ĐỘ MỚI (USE_LEGACY_CANVAS = 0): Tự động Canvas, Nền Trắng, Feather Blending
-    // =========================================================================
     // 1. Tính toán ma trận nghịch đảo H^-1
     float H_inv[9];
     if (!helper_invert_3x3(H, H_inv)) {
@@ -2332,118 +1939,11 @@ void v0_warp_and_blend(unsigned char* imgA_rgb, int wA, int hA,
 #if BLEND_MODE == BLEND_MODE_MULTIBAND
     // BƯỚC 2: FUSION TẦN SỐ THẤP (BURT & ADELSON MULTI-BAND BLENDING)
     // Tự động triệt tiêu vệt cắt ranh giới độ sáng/phơi sáng mà vẫn giữ 100% cạnh sắc nét không bị bóng ma
-#if SEAM_DP_ENABLE
     if (min_ox <= max_ox && min_oy <= max_oy) {
         int bw_ = max_ox - min_ox + 1;
         int blur_radius_ = (bw_ > 300) ? 45 : (bw_ / 6 + 5);
         helper_seam_dp_blend(imgA_rgb, wA, hA, imgB_rgb, wB, hB, H, H_inv, off_x, off_y,
                              img_out_panorama, out_w, min_ox, max_ox, min_oy, max_oy, blur_radius_);
     }
-#else
-    if (min_ox <= max_ox && min_oy <= max_oy) {
-        int bw = max_ox - min_ox + 1;
-        int bh = max_oy - min_oy + 1;
-        size_t box_npix = (size_t)bw * bh;
-
-        float* delta_raw = (float*)calloc(box_npix * 3, sizeof(float));
-        float* mask_ov   = (float*)calloc(box_npix, sizeof(float));
-        float* delta_low = (float*)malloc(box_npix * 3 * sizeof(float));
-
-        if (delta_raw && mask_ov && delta_low) {
-            // Quét lại chỉ trong bounding box vùng chồng lấn
-            for (int y = min_oy; y <= max_oy; ++y) {
-                float ym = (float)y - off_y;
-                for (int x = min_ox; x <= max_ox; ++x) {
-                    float xm = (float)x - off_x;
-                    float xa, ya;
-                    helper_inverse_midplane(xm, ym, wA, hA, H, &xa, &ya);
-
-                    if (xa >= 0.0f && xa < (float)(wA - 1) && ya >= 0.0f && ya < (float)(hA - 1)) {
-                        float w_B = H_inv[6] * xa + H_inv[7] * ya + H_inv[8];
-                        if (fabsf(w_B) > 1e-6f) {
-                            float x_B = (H_inv[0] * xa + H_inv[1] * ya + H_inv[2]) / w_B;
-                            float y_B = (H_inv[3] * xa + H_inv[4] * ya + H_inv[5]) / w_B;
-
-                            if (x_B >= 0.0f && x_B < (float)(wB - 1) && y_B >= 0.0f && y_B < (float)(hB - 1)) {
-                                unsigned char cA[3], cB[3];
-                                helper_bilinear_interpolate(imgA_rgb, wA, hA, xa, ya, cA);
-                                helper_bilinear_interpolate(imgB_rgb, wB, hB, x_B, y_B, cB);
-
-                                int b_idx = (y - min_oy) * bw + (x - min_ox);
-                                delta_raw[b_idx * 3 + 0] = (float)cB[0] - (float)cA[0];
-                                delta_raw[b_idx * 3 + 1] = (float)cB[1] - (float)cA[1];
-                                delta_raw[b_idx * 3 + 2] = (float)cB[2] - (float)cA[2];
-                                mask_ov[b_idx]           = 1.0f;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Bán kính làm mượt dải tần số thấp tỉ lệ theo kích thước ảnh
-            int blur_radius = (bw > 300) ? 45 : (bw / 6 + 5);
-            helper_separable_blur_overlap(delta_raw, mask_ov, delta_low, bw, bh, blur_radius);
-
-            // Bù dải tần số thấp mượt mà qua vết cắt
-            for (int y = min_oy; y <= max_oy; ++y) {
-                float ym = (float)y - off_y;
-                for (int x = min_ox; x <= max_ox; ++x) {
-                    int b_idx = (y - min_oy) * bw + (x - min_ox);
-                    if (mask_ov[b_idx] > 0.5f) {
-                        float xm = (float)x - off_x;
-                        float xa, ya;
-                        helper_inverse_midplane(xm, ym, wA, hA, H, &xa, &ya);
-                        float w_B = H_inv[6] * xa + H_inv[7] * ya + H_inv[8];
-                        float x_B = (H_inv[0] * xa + H_inv[1] * ya + H_inv[2]) / w_B;
-                        float y_B = (H_inv[3] * xa + H_inv[4] * ya + H_inv[5]) / w_B;
-
-                        float dA_x = fminf(xa, (float)wA - 1.0f - xa);
-                        float dA_y = fminf(ya, (float)hA - 1.0f - ya);
-                        float distA = fminf(dA_x, dA_y);
-                        if (distA < 0.0f) distA = 0.0f;
-
-                        float dB_x = fminf(x_B, (float)wB - 1.0f - x_B);
-                        float dB_y = fminf(y_B, (float)hB - 1.0f - y_B);
-                        float distB = fminf(dB_x, dB_y);
-                        if (distB < 0.0f) distB = 0.0f;
-
-                        float sumDist = distA + distB;
-                        float W = (sumDist > 1e-4f) ? (distA / sumDist) : 0.5f;
-
-                        int out_idx = (y * out_w + x) * 3;
-                        if (distA >= distB) {
-                            // Phía A: Bù (1 - W) * delta_low
-                            for (int c = 0; c < 3; ++c) {
-                                float val = (float)img_out_panorama[out_idx + c] + (1.0f - W) * delta_low[b_idx * 3 + c] + 0.5f;
-                                if (val < 0.0f) val = 0.0f;
-                                if (val > 255.0f) val = 255.0f;
-                                img_out_panorama[out_idx + c] = (unsigned char)val;
-                            }
-                        } else {
-                            // Phía B: Trừ W * delta_low
-                            for (int c = 0; c < 3; ++c) {
-                                float val = (float)img_out_panorama[out_idx + c] - W * delta_low[b_idx * 3 + c] + 0.5f;
-                                if (val < 0.0f) val = 0.0f;
-                                if (val > 255.0f) val = 255.0f;
-                                img_out_panorama[out_idx + c] = (unsigned char)val;
-                            }
-                        }
-                    }
-                }
-            }
-
-            free(delta_raw);
-            free(mask_ov);
-            free(delta_low);
-        }
-    }
-#endif /* SEAM_DP_ENABLE */
-#endif
-
-#if DRAW_OUTLINES
-    // Vẽ khung viền đỏ (A) và xanh dương (B) như Figure 1
-    draw_trapezoid_outlines(img_out_panorama, out_w, out_h, wA, hA, wB, hB, H, off_x, off_y);
-#endif
-
 #endif
 }

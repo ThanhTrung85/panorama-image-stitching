@@ -10,6 +10,11 @@
 #include "stb_image.h"
 #include "stb_image_write.h"
 
+// Forward declaration của v0_compute_canvas (nội bộ trong v0_sequential.c)
+extern "C" void v0_compute_canvas(int wA, int hA, int wB, int hB, const float* H,
+                                  int max_dim,
+                                  int* out_w, int* out_h, float* off_x, float* off_y);
+
 using namespace std;
 using namespace std::chrono;
 
