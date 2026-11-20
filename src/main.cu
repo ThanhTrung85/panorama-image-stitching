@@ -1,238 +1,228 @@
+// Authors: Nhóm 15
+// External sources adapted from: none (đọc/ghi ảnh dùng stb_image.h, stb_image_write.h - Sean Barrett, public domain)
+//
+// main.cu - chương trình chính: đọc 2 ảnh, chạy pipeline theo --version, đo thời gian từng stage, lưu panorama.
+// Cách dùng: ./stitch <left_image> <right_image> <output_image> --version <0|1|2|...> [--runs N]
+//
+// Quy ước đo thời gian (theo đề): chạy warm-up 1 lần không tính, sau đó đo N lần và lấy trung bình;
+// thời gian đọc/ghi ảnh KHÔNG được tính.
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <chrono> 
-#include <iostream>
+#include <chrono>
 
-// Bao gồm các header của dự án
 #include "versions.h"
-#include "cuda_utils.cuh" 
+#ifdef __CUDACC__
+#include "cuda_utils.cuh"      // V1 trở đi: CUDA_CHECK, đo thời gian bằng cudaEvent
+#endif
 #include "stb_image.h"
 #include "stb_image_write.h"
 
-using namespace std;
 using namespace std::chrono;
 
-// Macro tiện ích in thời gian
-#define PRINT_TIME(stage, duration) \
-    printf("Stage %s: %.3f ms\n", stage, duration)
+// ----------------------------------------------------------------------------
+// Đo thời gian CPU (V0): std::chrono::high_resolution_clock
+// ----------------------------------------------------------------------------
+template <typename F>
+static double time_ms(F&& fn) {
+    const auto t0 = high_resolution_clock::now();
+    fn();
+    const auto t1 = high_resolution_clock::now();
+    return duration_cast<duration<double, std::milli>>(t1 - t0).count();
+}
 
-void printUsage(const char* progName) {
-    printf("Usage: %s <left_image> <right_image> <output_image> --version <0|1|2|...> [--runs N]\n", progName);
+enum { NUM_STAGES = 6 };
+static const char* STAGE_NAMES[NUM_STAGES] = {
+    "1 (Preprocess)", "2 (Keypoints)", "3 (Descriptors)", "4 (Matching)", "5 (RANSAC)", "6 (Warp/Blend)"
+};
+
+// ----------------------------------------------------------------------------
+// Toàn bộ dữ liệu của một lần chạy pipeline (host)
+// ----------------------------------------------------------------------------
+struct Context {
+    // ảnh vào (RGB, 3 kênh) và ảnh xám
+    unsigned char *rgbA = NULL, *rgbB = NULL;
+    int wA = 0, hA = 0, wB = 0, hB = 0;
+    unsigned char *grayA = NULL, *grayB = NULL;
+    // keypoint + descriptor
+    Keypoint *kptsA = NULL, *kptsB = NULL;
+    int numA = 0, numB = 0;
+    unsigned char *descA = NULL, *descB = NULL;
+    // match + homography (B -> A)
+    Match* matches = NULL;
+    int numMatches = 0;
+    float H[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    int inliers = 0;
+    // panorama
+    unsigned char* pano = NULL;
+    int outW = 0, outH = 0;
+    bool canvasFallback = false;
+};
+
+static bool context_alloc(Context& c) {
+    c.grayA = (unsigned char*)malloc((size_t)c.wA * c.hA);
+    c.grayB = (unsigned char*)malloc((size_t)c.wB * c.hB);
+    c.kptsA = (Keypoint*)malloc(MAX_KEYPOINTS * sizeof(Keypoint));
+    c.kptsB = (Keypoint*)malloc(MAX_KEYPOINTS * sizeof(Keypoint));
+    c.descA = (unsigned char*)malloc((size_t)MAX_KEYPOINTS * DESC_LENGTH);
+    c.descB = (unsigned char*)malloc((size_t)MAX_KEYPOINTS * DESC_LENGTH);
+    c.matches = (Match*)malloc(MAX_MATCHES * sizeof(Match));
+    return c.grayA && c.grayB && c.kptsA && c.kptsB && c.descA && c.descB && c.matches;
+}
+
+static void context_free(Context& c) {
+    stbi_image_free(c.rgbA);
+    stbi_image_free(c.rgbB);
+    free(c.grayA); free(c.grayB);
+    free(c.kptsA); free(c.kptsB);
+    free(c.descA); free(c.descB);
+    free(c.matches);
+    free(c.pano);
+}
+
+// ----------------------------------------------------------------------------
+// V0: pipeline tuần tự. ms[i] = thời gian stage i+1 (mili-giây)
+// ----------------------------------------------------------------------------
+static void run_v0(Context& c, double ms[NUM_STAGES]) {
+    ms[0] = time_ms([&] {
+        v0_preprocess(c.rgbA, c.grayA, c.wA, c.hA);
+        v0_preprocess(c.rgbB, c.grayB, c.wB, c.hB);
+    });
+    ms[1] = time_ms([&] {
+        c.numA = v0_detect_keypoints(c.grayA, c.wA, c.hA, c.kptsA, MAX_KEYPOINTS);
+        c.numB = v0_detect_keypoints(c.grayB, c.wB, c.hB, c.kptsB, MAX_KEYPOINTS);
+    });
+    ms[2] = time_ms([&] {
+        v0_compute_descriptors(c.grayA, c.wA, c.hA, c.kptsA, c.numA, c.descA);
+        v0_compute_descriptors(c.grayB, c.wB, c.hB, c.kptsB, c.numB, c.descB);
+    });
+    ms[3] = time_ms([&] {
+        c.numMatches = v0_match_features(c.descA, c.numA, c.descB, c.numB, c.matches, MAX_MATCHES);
+    });
+    ms[4] = time_ms([&] {
+        c.inliers = v0_estimate_homography(c.kptsA, c.kptsB, c.matches, c.numMatches,
+                                           ransac_threshold_for_width(c.wA), c.H);
+    });
+    ms[5] = time_ms([&] {
+        int ox = 0, oy = 0, w = 0, h = 0;
+        float M2A[9], M2B[9];
+        // Canvas dựng ở khung giữa (H^1/2); nếu H không dùng được thì tự rơi về bố cục A | B cạnh nhau
+        int longest = c.wA > c.hA ? c.wA : c.hA;
+        if (c.wB > longest) longest = c.wB;
+        if (c.hB > longest) longest = c.hB;
+        const int max_dim = (int)(CANVAS_MAX_SCALE * (float)longest);
+        c.canvasFallback = !v0_compute_canvas(c.wA, c.hA, c.wB, c.hB, c.H, max_dim, &w, &h, &ox, &oy, M2A, M2B);
+        if (w != c.outW || h != c.outH || !c.pano) {      // chỉ cấp phát lại khi kích thước đổi (lần warm-up)
+            free(c.pano);
+            c.outW = w; c.outH = h;
+            c.pano = (unsigned char*)malloc((size_t)w * h * 3);
+        }
+        v0_warp_and_blend(c.rgbA, c.wA, c.hA, c.rgbB, c.wB, c.hB, M2A, M2B, c.pano, c.outW, c.outH, ox, oy);
+    });
+}
+
+// ----------------------------------------------------------------------------
+// Tiện ích
+// ----------------------------------------------------------------------------
+static void print_usage(const char* prog) {
+    printf("Usage: %s <left_image> <right_image> <output_image> --version <0|1|2|...> [--runs N]\n", prog);
+}
+
+static bool ends_with_ci(const char* s, const char* suffix) {
+    const size_t ls = strlen(s), lx = strlen(suffix);
+    if (ls < lx) return false;
+    for (size_t i = 0; i < lx; ++i) {
+        char a = s[ls - lx + i], b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
 }
 
 int main(int argc, char** argv) {
-    // 1. Phân tích đối số dòng lệnh (CLI parsing)
-    if (argc < 6) {
-        printUsage(argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    char* leftImgPath = argv[1];
-    char* rightImgPath = argv[2];
-    char* outImgPath = argv[3];
+    // 1. Tham số dòng lệnh
+    if (argc < 6) { print_usage(argv[0]); return EXIT_FAILURE; }
+    const char* leftPath = argv[1];
+    const char* rightPath = argv[2];
+    const char* outPath = argv[3];
     int version = -1;
-    int runs = 5; // Mặc định chạy 5 lần theo yêu cầu
-
-    for (int i = 4; i < argc; i++) {
-        if (strcmp(argv[i], "--version") == 0 && i + 1 < argc) {
-            version = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) {
-            runs = atoi(argv[++i]);
-        }
+    int runs = 5;
+    for (int i = 4; i < argc; ++i) {
+        if (strcmp(argv[i], "--version") == 0 && i + 1 < argc) version = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) runs = atoi(argv[++i]);
     }
+    if (version < 0) { printf("Error: Missing or invalid --version argument.\n"); print_usage(argv[0]); return EXIT_FAILURE; }
+    if (runs < 1) runs = 1;
+    if (version != 0) { printf("Version %d is not implemented yet.\n", version); return EXIT_FAILURE; }
 
-    if (version == -1) {
-        printf("Error: Missing or invalid --version argument.\n");
-        printUsage(argv[0]);
-        return EXIT_FAILURE;
-    }
-    
     printf("Configuration:\n");
-    printf("- Left Image : %s\n", leftImgPath);
-    printf("- Right Image: %s\n", rightImgPath);
-    printf("- Output     : %s\n", outImgPath);
-    printf("- Version    : %d\n", version);
-    printf("- Runs       : %d\n\n", runs);
+    printf("- Left Image : %s\n- Right Image: %s\n- Output     : %s\n- Version    : %d\n- Runs       : %d\n\n",
+           leftPath, rightPath, outPath, version, runs);
 
-    // 2. Đọc ảnh đầu vào bằng stb_image
-    int wA, hA, cA;
-    int wB, hB, cB;
-    // Yêu cầu thư viện stb ép đọc ảnh về dạng 3 kênh (RGB) dù ảnh gốc có là gì
-    unsigned char* imgA_rgb = stbi_load(leftImgPath, &wA, &hA, &cA, 3);
-    unsigned char* imgB_rgb = stbi_load(rightImgPath, &wB, &hB, &cB, 3);
-
-    if (!imgA_rgb || !imgB_rgb) {
+    // 2. Đọc ảnh (ép về 3 kênh RGB)
+    Context ctx;
+    int ca, cb;
+    ctx.rgbA = stbi_load(leftPath, &ctx.wA, &ctx.hA, &ca, 3);
+    ctx.rgbB = stbi_load(rightPath, &ctx.wB, &ctx.hB, &cb, 3);
+    if (!ctx.rgbA || !ctx.rgbB) {
         printf("Error: Could not load input images.\n");
-        if(imgA_rgb) stbi_image_free(imgA_rgb);
-        if(imgB_rgb) stbi_image_free(imgB_rgb);
+        context_free(ctx);
         return EXIT_FAILURE;
     }
-    
-    printf("Image A loaded: %dx%d (3 channels)\n", wA, hA);
-    printf("Image B loaded: %dx%d (3 channels)\n", wB, hB);
+    printf("Image A loaded: %dx%d (3 channels)\n", ctx.wA, ctx.hA);
+    printf("Image B loaded: %dx%d (3 channels)\n", ctx.wB, ctx.hB);
+    if (!context_alloc(ctx)) { printf("Error: out of memory.\n"); context_free(ctx); return EXIT_FAILURE; }
 
-    // 3. Cấp phát bộ nhớ cho mảng 1D
-    // - Ảnh xám A và B
-    unsigned char* imgA_gray = (unsigned char*)malloc(wA * hA);
-    unsigned char* imgB_gray = (unsigned char*)malloc(wB * hB);
-    
-    // - Keypoints 
-    Keypoint* kptsA = (Keypoint*)malloc(MAX_KEYPOINTS * sizeof(Keypoint));
-    Keypoint* kptsB = (Keypoint*)malloc(MAX_KEYPOINTS * sizeof(Keypoint));
-    int num_kptsA = 0;
-    int num_kptsB = 0;
-
-    // - Descriptors (Mảng 1D trải phẳng)
-    unsigned char* descA = (unsigned char*)malloc(MAX_KEYPOINTS * DESC_LENGTH);
-    unsigned char* descB = (unsigned char*)malloc(MAX_KEYPOINTS * DESC_LENGTH);
-
-    // - Matches
-    Match* matches = (Match*)malloc(MAX_MATCHES * sizeof(Match));
-    int num_matches = 0;
-
-    // - Ma trận Homography (Mảng 1D 9 phần tử)
-    float H[9] = {0};
-
-    // - Ảnh Panorama đầu ra 
-    int out_w = wA + wB; 
-    int out_h = (hA > hB) ? hA : hB;
-    unsigned char* img_out_panorama = (unsigned char*)calloc(out_w * out_h * 3, sizeof(unsigned char));
-
-    // 4. Vòng lặp đếm giờ và thực thi
-    double total_time = 0.0;
-    // Chạy warm-up 1 lần (i = -1) và không cộng thời gian, sau đó chạy `runs` lần
-    for (int i = -1; i < runs; i++) {
+    // 3. Warm-up (i = -1, không tính) rồi `runs` lần đo
+    double stage_sum[NUM_STAGES] = { 0 };
+    double total_sum = 0.0;
+    for (int i = -1; i < runs; ++i) {
         if (i == 0) printf("\nStarting %d measured runs...\n", runs);
 
-        // ĐO TOÀN BỘ CHƯƠNG TRÌNH
-        auto start_pipeline = high_resolution_clock::now();
+        double ms[NUM_STAGES] = { 0 };
+        const double total = time_ms([&] { run_v0(ctx, ms); });
+        if (i < 0) continue;
 
-        // Version 0: Sequential C/C++
-
-        if (version == 0) {
-            
-            //1: Preprocess
-            auto start_s1 = high_resolution_clock::now();
-            v0_preprocess(imgA_rgb, imgA_gray, wA, hA);
-            v0_preprocess(imgB_rgb, imgB_gray, wB, hB);
-            auto end_s1 = high_resolution_clock::now();
-            double time_s1 = duration_cast<duration<double, milli>>(end_s1 - start_s1).count();
-            if (i >= 0) PRINT_TIME("1 (Preprocess)", time_s1);
-
-            //2: Keypoints
-            auto start_s2 = high_resolution_clock::now();
-            num_kptsA = v0_detect_keypoints(imgA_gray, wA, hA, kptsA, MAX_KEYPOINTS);
-            num_kptsB = v0_detect_keypoints(imgB_gray, wB, hB, kptsB, MAX_KEYPOINTS);
-            auto end_s2 = high_resolution_clock::now();
-            double time_s2 = duration_cast<duration<double, milli>>(end_s2 - start_s2).count();
-            if (i >= 0) {
-                 PRINT_TIME("2 (Keypoints)", time_s2);
-                 printf("    -> Found %d kpts in A, %d kpts in B\n", num_kptsA, num_kptsB);
-            }
-
-            // 3: Descriptors
-            auto start_s3 = high_resolution_clock::now();
-            v0_compute_descriptors(imgA_gray, wA, hA, kptsA, num_kptsA, descA);
-            v0_compute_descriptors(imgB_gray, wB, hB, kptsB, num_kptsB, descB);
-            auto end_s3 = high_resolution_clock::now();
-            double time_s3 = duration_cast<duration<double, milli>>(end_s3 - start_s3).count();
-            if (i >= 0) PRINT_TIME("3 (Descriptors)", time_s3);
-
-            // 4: Match Features 
-            auto start_s4 = high_resolution_clock::now();
-            num_matches = v0_match_features(descA, num_kptsA, descB, num_kptsB, matches, MAX_MATCHES);
-            auto end_s4 = high_resolution_clock::now();
-            double time_s4 = duration_cast<duration<double, milli>>(end_s4 - start_s4).count();
-            if (i >= 0) {
-                PRINT_TIME("4 (Matching)", time_s4);
-                printf("    -> Found %d matches\n", num_matches);
-            }
-
-            // 5: RANSAC Homography 
-            auto start_s5 = high_resolution_clock::now();
-            v0_estimate_homography(kptsA, kptsB, matches, num_matches, H);
-            auto end_s5 = high_resolution_clock::now();
-            double time_s5 = duration_cast<duration<double, milli>>(end_s5 - start_s5).count();
-            if (i >= 0) PRINT_TIME("5 (RANSAC)", time_s5);
-
-            // 6: Warp & Blend 
-            auto start_s6 = high_resolution_clock::now();
-            v0_warp_and_blend(imgA_rgb, wA, hA, imgB_rgb, wB, hB, H, img_out_panorama, out_w, out_h);
-            auto end_s6 = high_resolution_clock::now();
-            double time_s6 = duration_cast<duration<double, milli>>(end_s6 - start_s6).count();
-            if (i >= 0) PRINT_TIME("6 (Warp/Blend)", time_s6);
-            
-        } 
-        // Version 1: Basic CUDA (Final)
-        else if (version == 1) {
-            printf("CUDA version not implemented yet.\n");
-            break;
-        } else {
-            printf("Unknown version.\n");
-            break;
+        for (int s = 0; s < NUM_STAGES; ++s) {
+            printf("Stage %s: %.3f ms\n", STAGE_NAMES[s], ms[s]);
+            stage_sum[s] += ms[s];
+            if (s == 1) printf("    -> Found %d kpts in A, %d kpts in B\n", ctx.numA, ctx.numB);
+            if (s == 3) printf("    -> Found %d matches\n", ctx.numMatches);
+            if (s == 4) printf("    -> RANSAC inliers: %d / %d matches\n", ctx.inliers, ctx.numMatches);
         }
-
-        auto end_pipeline = high_resolution_clock::now();
-        double time_pipeline = duration_cast<duration<double, milli>>(end_pipeline - start_pipeline).count();
-        if (i >= 0) {
-            printf("--> Total Pipeline Time (Run %d): %.3f ms\n", i+1, time_pipeline);
-            total_time += time_pipeline;
-        }
+        printf("--> Total Pipeline Time (Run %d): %.3f ms\n", i + 1, total);
+        total_sum += total;
     }
 
-    // 5. Tính trung bình và xuất ảnh
-    if (version == 0) {
-        printf("\n--------------------------------\n");
-        printf("AVERAGE END-TO-END TIME: %.3f ms\n", total_time / runs);
-        printf("--------------------------------\n");
+    // 4. Báo cáo
+    if (ctx.inliers < MIN_INLIERS_WARN)
+        printf("\nWARNING: only %d inliers - homography is probably unreliable.\n", ctx.inliers);
+    if (ctx.canvasFallback)
+        printf("WARNING: homography is unusable, B was placed next to A without warping.\n");
 
-        // 1. Quét tìm cột biên phải thực tế (loại bỏ vùng canvas đen thừa)
-        int actual_w = out_w;
-        for (int x = out_w - 1; x >= 0; --x) {
-            bool has_pixel = false;
-            for (int y = 0; y < out_h; ++y) {
-                int idx = (y * out_w + x) * 3;
-                if (img_out_panorama[idx] > 0 || img_out_panorama[idx + 1] > 0 || img_out_panorama[idx + 2] > 0) {
-                    has_pixel = true;
-                    break;
-                }
-            }
-            if (has_pixel) {
-                actual_w = x + 1;
-                break;
-            }
-        }
+    printf("\nAverage per stage over %d runs:\n", runs);
+    for (int s = 0; s < NUM_STAGES; ++s)
+        printf("  Stage %-16s %9.3f ms  (%4.1f%%)\n", STAGE_NAMES[s], stage_sum[s] / runs,
+               100.0 * stage_sum[s] / (total_sum > 0 ? total_sum : 1.0));
 
-        // 2. Ghi mảng ra file ảnh (.jpg) với kích thước vừa khít
-        if (actual_w < out_w && actual_w > 0) {
-            unsigned char* cropped = (unsigned char*)malloc((size_t)actual_w * out_h * 3);
-            if (cropped) {
-                for (int y = 0; y < out_h; ++y) {
-                    memcpy(cropped + (size_t)y * actual_w * 3, img_out_panorama + (size_t)y * out_w * 3, (size_t)actual_w * 3);
-                }
-                stbi_write_jpg(outImgPath, actual_w, out_h, 3, cropped, 100);
-                free(cropped);
-            } else {
-                stbi_write_jpg(outImgPath, out_w, out_h, 3, img_out_panorama, 100);
-            }
-        } else {
-            stbi_write_jpg(outImgPath, out_w, out_h, 3, img_out_panorama, 100);
-        }
-        printf("Saved panorama to %s (Cropped width: %d px, removed black margin)\n", outImgPath, actual_w);
+    printf("ESTIMATED_H: %.10f %.10f %.10f %.10f %.10f %.10f %.10f %.10f %.10f\n",
+           ctx.H[0], ctx.H[1], ctx.H[2], ctx.H[3], ctx.H[4], ctx.H[5], ctx.H[6], ctx.H[7], ctx.H[8]);
+    printf("INLIERS: %d\n", ctx.inliers);
+    printf("\n--------------------------------\n");
+    printf("AVERAGE END-TO-END TIME: %.3f ms\n", total_sum / runs);
+    printf("--------------------------------\n");
+
+    // 5. Lưu panorama (.png -> PNG, còn lại -> JPEG chất lượng 95)
+    if (ctx.pano) {
+        if (ends_with_ci(outPath, ".png"))
+            stbi_write_png(outPath, ctx.outW, ctx.outH, 3, ctx.pano, ctx.outW * 3);
+        else
+            stbi_write_jpg(outPath, ctx.outW, ctx.outH, 3, ctx.pano, 95);
+        printf("Saved panorama to %s (%dx%d px)\n", outPath, ctx.outW, ctx.outH);
     }
 
-    // 6. Dọn dẹp RAM
-    stbi_image_free(imgA_rgb);
-    stbi_image_free(imgB_rgb);
-    free(imgA_gray);
-    free(imgB_gray);
-    free(kptsA);
-    free(kptsB);
-    free(descA);
-    free(descB);
-    free(matches);
-    free(img_out_panorama);
-
+    v0_cleanup();
+    context_free(ctx);
     return EXIT_SUCCESS;
 }

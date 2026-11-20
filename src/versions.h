@@ -1,44 +1,66 @@
+// Authors: Nhóm 15
+// External sources adapted from: none
+//
+// versions.h - khai báo hàm của các version. Mọi version dùng chung kiểu dữ liệu và tham số ở common.h.
 #ifndef VERSIONS_H
 #define VERSIONS_H
 
 #include "common.h"
 
-/* 
- * THIẾT KẾ MỞ RỘNG CUDA:
- * Toàn bộ dữ liệu truyền vào là mảng 1D.
- * - Ảnh Grayscale 1D: index = row * width + col
- * - Ảnh RGB 1D: index = (row * width + col) * 3 + channel
- */
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+// ----------------------------------------------------------------------------
+// Helper dùng chung (host) - V1, V2, ... gọi lại để kết quả khớp V0
+// ----------------------------------------------------------------------------
+// Bảng BRIEF: BRIEF_COMPARISONS dòng, mỗi dòng 4 số (ax, ay, bx, by). GPU copy sang constant memory.
+const signed char* brief_get_pattern(void);
 
-// Stage 1: Tiền xử lý (RGB -> Grayscale -> Blur)
-void v0_preprocess(unsigned char* img_in_rgb, unsigned char* img_out_gray, int width, int height);
+// Sinh sẵn chỉ số mẫu RANSAC: out_samples có iters*4 phần tử, 4 chỉ số khác nhau trong [0, num_matches).
+// GPU dùng đúng dãy này => cùng hypothesis với V0.
+void ransac_generate_samples(int num_matches, int iters, int* out_samples);
 
-// Stage 2: Phát hiện điểm đặc trưng
-// Hàm trả về số lượng keypoint thực tế tìm được (<= max_kpts)
-int v0_detect_keypoints(unsigned char* img_gray, int width, int height, Keypoint* out_kpts, int max_kpts);
+// Ngưỡng inlier (px) theo độ rộng ảnh: RANSAC_THRESH_PX khi <= 1920, tăng tuyến tính khi lớn hơn
+float ransac_threshold_for_width(int width);
 
-// Stage 3: Trích xuất đặc trưng
-// out_desc là mảng 1D kích thước (num_kpts * DESC_LENGTH)
-void v0_compute_descriptors(unsigned char* img_gray, int width, int height, Keypoint* kpts, int num_kpts, unsigned char* out_desc);
+// ----------------------------------------------------------------------------
+// V0 - Sequential (CPU, 1 luồng)
+// ----------------------------------------------------------------------------
+// Stage 1: RGB -> xám -> Gaussian tách. img_out_gray: width*height byte.
+void v0_preprocess(const unsigned char* img_in_rgb, unsigned char* img_out_gray, int width, int height);
 
-// Stage 4: Ghép cặp đặc trưng (Brute-force + Ratio Test)
-// Hàm trả về số lượng cặp thực tế khớp nhau
-int v0_match_features(unsigned char* descA, int numA, unsigned char* descB, int numB, Match* out_matches, int max_matches);
+// Stage 2: Harris + NMS + top-N mỗi ô lưới. Trả về số keypoint (<= max_kpts).
+int  v0_detect_keypoints(const unsigned char* img_gray, int width, int height, Keypoint* out_kpts, int max_kpts);
 
-// Stage 5: Ước lượng Homography (RANSAC)
-// out_H là mảng 1D gồm 9 phần tử float (ma trận 3x3 trải phẳng)
-void v0_estimate_homography(Keypoint* kptsA, Keypoint* kptsB, Match* matches, int num_matches, float* out_H);
+// Stage 3: BRIEF. out_desc: num_kpts * DESC_LENGTH byte.
+void v0_compute_descriptors(const unsigned char* img_gray, int width, int height,
+                            const Keypoint* kpts, int num_kpts, unsigned char* out_desc);
 
-// Stage 6: Uốn cong và Pha trộn (Inverse Warping & Blending)
-void v0_warp_and_blend(unsigned char* imgA, int wA, int hA, 
-                       unsigned char* imgB, int wB, int hB, 
-                       float* H, unsigned char* img_out_panorama, int out_w, int out_h);
+// Stage 4: brute-force Hamming + ratio test + cross-check. Trả về số match.
+int  v0_match_features(const unsigned char* descA, int numA, const unsigned char* descB, int numB,
+                       Match* out_matches, int max_matches);
 
+// Stage 5: RANSAC + DLT + LS. out_H (3x3, row-major) ánh xạ ảnh B -> hệ toạ độ ảnh A.
+// Trả về số inlier cuối cùng (0 nếu thất bại, khi đó out_H = ma trận đơn vị).
+int  v0_estimate_homography(const Keypoint* kptsA, const Keypoint* kptsB, const Match* matches,
+                            int num_matches, float thresh_px, float* out_H);
+
+// Stage 6a: dựng khung canvas ở GIỮA hai ảnh bằng P = H^(1/2) (xem v0_sequential.cpp).
+// Trả về M2A, M2B (3x3 float, row-major): ánh xạ điểm của canvas -> toạ độ ảnh A / ảnh B.
+// Pixel (x, y) của canvas ứng với điểm (x - off_x, y - off_y) trong khung đó.
+// Trả về 1 nếu H hợp lệ; 0 nếu không (khi đó bố cục dự phòng: A | B cạnh nhau, không warp).
+int  v0_compute_canvas(int wA, int hA, int wB, int hB, const float* H, int max_dim,
+                       int* out_w, int* out_h, int* off_x, int* off_y, float* M2A, float* M2B);
+
+// Stage 6b: inverse warp cả hai ảnh + bù sáng + feathering.
+void v0_warp_and_blend(const unsigned char* imgA_rgb, int wA, int hA,
+                       const unsigned char* imgB_rgb, int wB, int hB,
+                       const float* M2A, const float* M2B,
+                       unsigned char* img_out_panorama, int out_w, int out_h, int offset_x, int offset_y);
+
+// Giải phóng bộ đệm làm việc tĩnh của V0 (gọi một lần trước khi thoát)
+void v0_cleanup(void);
 
 #ifdef __cplusplus
 }
