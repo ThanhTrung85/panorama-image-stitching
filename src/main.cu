@@ -108,10 +108,7 @@ static void run_v0(Context& c, double ms[NUM_STAGES]) {
         int ox = 0, oy = 0, w = 0, h = 0;
         float M2A[9], M2B[9];
         // Canvas dựng ở khung giữa (H^1/2); nếu H không dùng được thì tự rơi về bố cục A | B cạnh nhau
-        int longest = c.wA > c.hA ? c.wA : c.hA;
-        if (c.wB > longest) longest = c.wB;
-        if (c.hB > longest) longest = c.hB;
-        const int max_dim = (int)(CANVAS_MAX_SCALE * (float)longest);
+        const int max_dim = canvas_max_dim(c.wA, c.hA, c.wB, c.hB);
         c.canvasFallback = !v0_compute_canvas(c.wA, c.hA, c.wB, c.hB, c.H, max_dim, &w, &h, &ox, &oy, M2A, M2B);
         if (w != c.outW || h != c.outH || !c.pano) {      // chỉ cấp phát lại khi kích thước đổi (lần warm-up)
             free(c.pano);
@@ -121,6 +118,41 @@ static void run_v0(Context& c, double ms[NUM_STAGES]) {
         v0_warp_and_blend(c.rgbA, c.wA, c.hA, c.rgbB, c.wB, c.hB, M2A, M2B, c.pano, c.outW, c.outH, ox, oy);
     });
 }
+
+// ----------------------------------------------------------------------------
+// GPU (V1 trở đi): các version có chung giao diện create / run / destroy (xem versions.h)
+// ----------------------------------------------------------------------------
+struct RunStats {
+    double stage[NUM_STAGES] = { 0 };
+    double h2d = 0, d2h = 0, kernel = 0;     // chỉ có ý nghĩa với bản GPU
+    double total = 0;
+};
+
+#ifdef __CUDACC__
+static bool gpu_version_supported(int version) { return version == 1; }
+
+static void* gpu_create(int version, int wA, int hA, int wB, int hB) {
+    switch (version) {
+        case 1: return v1_create(wA, hA, wB, hB);
+        default: return NULL;
+    }
+}
+
+static int gpu_run(int version, void* g, const unsigned char* A, const unsigned char* B,
+                   PipelineOutput* out, GpuTimes* t) {
+    switch (version) {
+        case 1: return v1_run(g, A, B, out, t);
+        default: return 0;
+    }
+}
+
+static void gpu_destroy(int version, void* g) {
+    switch (version) {
+        case 1: v1_destroy(g); break;
+        default: break;
+    }
+}
+#endif
 
 // ----------------------------------------------------------------------------
 // Tiện ích
@@ -154,7 +186,12 @@ int main(int argc, char** argv) {
     }
     if (version < 0) { printf("Error: Missing or invalid --version argument.\n"); print_usage(argv[0]); return EXIT_FAILURE; }
     if (runs < 1) runs = 1;
-    if (version != 0) { printf("Version %d is not implemented yet.\n", version); return EXIT_FAILURE; }
+#ifdef __CUDACC__
+    const bool versionOk = (version == 0) || gpu_version_supported(version);
+#else
+    const bool versionOk = (version == 0);
+#endif
+    if (!versionOk) { printf("Version %d is not implemented yet.\n", version); return EXIT_FAILURE; }
 
     printf("Configuration:\n");
     printf("- Left Image : %s\n- Right Image: %s\n- Output     : %s\n- Version    : %d\n- Runs       : %d\n\n",
@@ -174,26 +211,55 @@ int main(int argc, char** argv) {
     printf("Image B loaded: %dx%d (3 channels)\n", ctx.wB, ctx.hB);
     if (!context_alloc(ctx)) { printf("Error: out of memory.\n"); context_free(ctx); return EXIT_FAILURE; }
 
-    // 3. Warm-up (i = -1, không tính) rồi `runs` lần đo
-    double stage_sum[NUM_STAGES] = { 0 };
-    double total_sum = 0.0;
+    // 3. Chuẩn bị GPU (cấp phát ngoài vùng đo) rồi warm-up (i = -1, không tính) + `runs` lần đo
+    const bool gpu = (version != 0);
+    void* gctx = NULL;
+#ifdef __CUDACC__
+    PipelineOutput gout;
+    memset(&gout, 0, sizeof(gout));
+    if (gpu) {
+        print_gpu_info();
+        gctx = gpu_create(version, ctx.wA, ctx.hA, ctx.wB, ctx.hB);
+    }
+#endif
+
+    RunStats sum;
     for (int i = -1; i < runs; ++i) {
         if (i == 0) printf("\nStarting %d measured runs...\n", runs);
 
-        double ms[NUM_STAGES] = { 0 };
-        const double total = time_ms([&] { run_v0(ctx, ms); });
+        RunStats rs;
+        if (!gpu) {
+            rs.total = time_ms([&] { run_v0(ctx, rs.stage); });
+        } else {
+#ifdef __CUDACC__
+            GpuTimes gt;
+            if (!gpu_run(version, gctx, ctx.rgbA, ctx.rgbB, &gout, &gt)) { printf("Error: GPU pipeline failed.\n"); return EXIT_FAILURE; }
+            for (int s = 0; s < NUM_STAGES; ++s) rs.stage[s] = gt.stage_ms[s];
+            rs.h2d = gt.h2d_ms; rs.d2h = gt.d2h_ms; rs.kernel = gt.kernel_ms; rs.total = gt.total_ms;
+            ctx.numA = gout.numA; ctx.numB = gout.numB; ctx.numMatches = gout.numMatches; ctx.inliers = gout.inliers;
+            for (int k = 0; k < 9; ++k) ctx.H[k] = gout.H[k];
+            ctx.outW = gout.outW; ctx.outH = gout.outH; ctx.canvasFallback = gout.canvasFallback != 0;
+#endif
+        }
         if (i < 0) continue;
 
         for (int s = 0; s < NUM_STAGES; ++s) {
-            printf("Stage %s: %.3f ms\n", STAGE_NAMES[s], ms[s]);
-            stage_sum[s] += ms[s];
+            printf("Stage %s: %.3f ms\n", STAGE_NAMES[s], rs.stage[s]);
+            sum.stage[s] += rs.stage[s];
             if (s == 1) printf("    -> Found %d kpts in A, %d kpts in B\n", ctx.numA, ctx.numB);
             if (s == 3) printf("    -> Found %d matches\n", ctx.numMatches);
             if (s == 4) printf("    -> RANSAC inliers: %d / %d matches\n", ctx.inliers, ctx.numMatches);
         }
-        printf("--> Total Pipeline Time (Run %d): %.3f ms\n", i + 1, total);
-        total_sum += total;
+        if (gpu) {
+            printf("Host->Device transfer: %.3f ms\n", rs.h2d);
+            printf("Device->Host transfer: %.3f ms\n", rs.d2h);
+            printf("Total kernel time (6 stages): %.3f ms\n", rs.kernel);
+            sum.h2d += rs.h2d; sum.d2h += rs.d2h; sum.kernel += rs.kernel;
+        }
+        printf("--> Total Pipeline Time (Run %d): %.3f ms\n", i + 1, rs.total);
+        sum.total += rs.total;
     }
+    const double total_sum = sum.total;
 
     // 4. Báo cáo
     if (ctx.inliers < MIN_INLIERS_WARN)
@@ -203,8 +269,13 @@ int main(int argc, char** argv) {
 
     printf("\nAverage per stage over %d runs:\n", runs);
     for (int s = 0; s < NUM_STAGES; ++s)
-        printf("  Stage %-16s %9.3f ms  (%4.1f%%)\n", STAGE_NAMES[s], stage_sum[s] / runs,
-               100.0 * stage_sum[s] / (total_sum > 0 ? total_sum : 1.0));
+        printf("  Stage %-16s %9.3f ms  (%4.1f%%)\n", STAGE_NAMES[s], sum.stage[s] / runs,
+               100.0 * sum.stage[s] / (total_sum > 0 ? total_sum : 1.0));
+    if (gpu) {
+        printf("  %-22s %9.3f ms\n", "Total kernel time", sum.kernel / runs);
+        printf("  %-22s %9.3f ms\n", "Host->Device transfer", sum.h2d / runs);
+        printf("  %-22s %9.3f ms\n", "Device->Host transfer", sum.d2h / runs);
+    }
 
     printf("ESTIMATED_H: %.10f %.10f %.10f %.10f %.10f %.10f %.10f %.10f %.10f\n",
            ctx.H[0], ctx.H[1], ctx.H[2], ctx.H[3], ctx.H[4], ctx.H[5], ctx.H[6], ctx.H[7], ctx.H[8]);
@@ -214,14 +285,21 @@ int main(int argc, char** argv) {
     printf("--------------------------------\n");
 
     // 5. Lưu panorama (.png -> PNG, còn lại -> JPEG chất lượng 95)
-    if (ctx.pano) {
+    const unsigned char* panoOut = ctx.pano;
+#ifdef __CUDACC__
+    if (gpu) panoOut = gout.pano;
+#endif
+    if (panoOut) {
         if (ends_with_ci(outPath, ".png"))
-            stbi_write_png(outPath, ctx.outW, ctx.outH, 3, ctx.pano, ctx.outW * 3);
+            stbi_write_png(outPath, ctx.outW, ctx.outH, 3, panoOut, ctx.outW * 3);
         else
-            stbi_write_jpg(outPath, ctx.outW, ctx.outH, 3, ctx.pano, 95);
+            stbi_write_jpg(outPath, ctx.outW, ctx.outH, 3, panoOut, 95);
         printf("Saved panorama to %s (%dx%d px)\n", outPath, ctx.outW, ctx.outH);
     }
 
+#ifdef __CUDACC__
+    if (gpu) gpu_destroy(version, gctx);
+#endif
     v0_cleanup();
     context_free(ctx);
     return EXIT_SUCCESS;

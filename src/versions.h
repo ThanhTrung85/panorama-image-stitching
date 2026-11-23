@@ -24,6 +24,9 @@ void ransac_generate_samples(int num_matches, int iters, int* out_samples);
 // Ngưỡng inlier (px) theo độ rộng ảnh: RANSAC_THRESH_PX khi <= 1920, tăng tuyến tính khi lớn hơn
 float ransac_threshold_for_width(int width);
 
+// Cạnh canvas tối đa cho phép (CANVAS_MAX_SCALE x cạnh lớn nhất của hai ảnh vào)
+int canvas_max_dim(int wA, int hA, int wB, int hB);
+
 // ----------------------------------------------------------------------------
 // V0 - Sequential (CPU, 1 luồng)
 // ----------------------------------------------------------------------------
@@ -61,6 +64,33 @@ void v0_warp_and_blend(const unsigned char* imgA_rgb, int wA, int hA,
 
 // Giải phóng bộ đệm làm việc tĩnh của V0 (gọi một lần trước khi thoát)
 void v0_cleanup(void);
+
+// ----------------------------------------------------------------------------
+// Kết quả và thời gian chung cho các version GPU (V1, V2, ...)
+// ----------------------------------------------------------------------------
+typedef struct {
+    float stage_ms[6];   // thời gian GPU từng stage (cudaEvent, gồm cả các lần đọc nhỏ về host trong stage đó)
+    float h2d_ms;        // chuyển 2 ảnh RGB host -> device
+    float d2h_ms;        // chuyển panorama device -> host
+    float kernel_ms;     // tổng 6 stage (không gồm h2d/d2h)
+    float total_ms;      // end-to-end: h2d + 6 stage + d2h
+} GpuTimes;
+
+typedef struct {
+    int numA, numB, numMatches, inliers;
+    float H[9];                       // B -> A (pixel), giống V0
+    int outW, outH;
+    int canvasFallback;               // 1 nếu H không dùng được (bố cục A | B cạnh nhau)
+    const unsigned char* pano;        // panorama trên host, do V1 sở hữu, hợp lệ tới lần v1_run kế tiếp
+} PipelineOutput;
+
+// ----------------------------------------------------------------------------
+// V1 - Basic CUDA (định nghĩa trong v1_basic.cu, chỉ biên dịch bằng nvcc)
+// ----------------------------------------------------------------------------
+void* v1_create(int wA, int hA, int wB, int hB);   // cấp phát bộ nhớ GPU một lần (ngoài vùng đo)
+int   v1_run(void* ctx, const unsigned char* rgbA, const unsigned char* rgbB,
+             PipelineOutput* out, GpuTimes* times); // chạy 1 lần toàn bộ pipeline; trả 1 nếu thành công
+void  v1_destroy(void* ctx);
 
 #ifdef __cplusplus
 }

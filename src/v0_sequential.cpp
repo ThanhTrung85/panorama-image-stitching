@@ -460,6 +460,13 @@ float ransac_threshold_for_width(int width) {
     return RANSAC_THRESH_PX * (width > 1920 ? (float)width / 1920.0f : 1.0f);
 }
 
+int canvas_max_dim(int wA, int hA, int wB, int hB) {
+    int longest = wA > hA ? wA : hA;
+    if (wB > longest) longest = wB;
+    if (hB > longest) longest = hB;
+    return (int)(CANVAS_MAX_SCALE * (float)longest);
+}
+
 int v0_estimate_homography(const Keypoint* kptsA, const Keypoint* kptsB, const Match* matches,
                            int num_matches, float thresh_px, float* out_H) {
     for (int i = 0; i < 9; ++i) out_H[i] = (i % 4 == 0) ? 1.0f : 0.0f;
