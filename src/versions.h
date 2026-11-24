@@ -92,6 +92,15 @@ int   v1_run(void* ctx, const unsigned char* rgbA, const unsigned char* rgbB,
              PipelineOutput* out, GpuTimes* times); // chạy 1 lần toàn bộ pipeline; trả 1 nếu thành công
 void  v1_destroy(void* ctx);
 
+// ----------------------------------------------------------------------------
+// V2 - Optimized CUDA: V1 + kernel fusion / shared-memory tiling cho Stage 1 và Stage 2a-d (v2_opt.cu)
+// Cùng giao diện với V1.
+// ----------------------------------------------------------------------------
+void* v2_create(int wA, int hA, int wB, int hB);
+int   v2_run(void* ctx, const unsigned char* rgbA, const unsigned char* rgbB,
+             PipelineOutput* out, GpuTimes* times);
+void  v2_destroy(void* ctx);
+
 #ifdef __cplusplus
 }
 #endif

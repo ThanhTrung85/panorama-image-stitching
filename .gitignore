@@ -2,14 +2,15 @@
 src/images/
 panorama_out
 
-
 CSC14120_2026_Final Project_MidTerm.md
 CSC14120_2026_Final Project.md
 
 input/
+results/
 
 stitch
 
-log_v0.txt
-log_v1.txt
+log*
+
+prof*
 

@@ -129,11 +129,12 @@ struct RunStats {
 };
 
 #ifdef __CUDACC__
-static bool gpu_version_supported(int version) { return version == 1; }
+static bool gpu_version_supported(int version) { return version == 1 || version == 2; }
 
 static void* gpu_create(int version, int wA, int hA, int wB, int hB) {
     switch (version) {
         case 1: return v1_create(wA, hA, wB, hB);
+        case 2: return v2_create(wA, hA, wB, hB);
         default: return NULL;
     }
 }
@@ -142,6 +143,7 @@ static int gpu_run(int version, void* g, const unsigned char* A, const unsigned 
                    PipelineOutput* out, GpuTimes* t) {
     switch (version) {
         case 1: return v1_run(g, A, B, out, t);
+        case 2: return v2_run(g, A, B, out, t);
         default: return 0;
     }
 }
@@ -149,6 +151,7 @@ static int gpu_run(int version, void* g, const unsigned char* A, const unsigned 
 static void gpu_destroy(int version, void* g) {
     switch (version) {
         case 1: v1_destroy(g); break;
+        case 2: v2_destroy(g); break;
         default: break;
     }
 }
