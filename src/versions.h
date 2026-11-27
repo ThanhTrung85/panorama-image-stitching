@@ -101,6 +101,14 @@ int   v2_run(void* ctx, const unsigned char* rgbA, const unsigned char* rgbB,
              PipelineOutput* out, GpuTimes* times);
 void  v2_destroy(void* ctx);
 
+// ----------------------------------------------------------------------------
+// V3 - V2 + pinned host memory cho truyền dữ liệu (v3_opt.cu). Cùng giao diện với V1/V2.
+// ----------------------------------------------------------------------------
+void* v3_create(int wA, int hA, int wB, int hB);
+int   v3_run(void* ctx, const unsigned char* rgbA, const unsigned char* rgbB,
+             PipelineOutput* out, GpuTimes* times);
+void  v3_destroy(void* ctx);
+
 #ifdef __cplusplus
 }
 #endif
